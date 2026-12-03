@@ -14,7 +14,7 @@ const names={preferred:'優惠顧客',non_supervisor:'非督導',supervisor:'督
 function render(){const v=$('view');v.replaceChildren();if(tab==='overview'){node('h2','經營總覽',v);if(members.some(m=>m.member_id.startsWith('DEMO-CB-')))node('p','目前為虛擬測試資料，非真實績效。',v);const grid=node('div',null,v,'cards');for(const [label,count] of [['會員總數',members.length],...Object.keys(names).slice(0,3).map(k=>[names[k],members.filter(m=>m.member_type===k).length])]){const c=node('div',label,grid,'card');node('strong',count,c)}node('p',batches.length?'已取得報表紀錄：'+batches.length:'尚未匯入資料，不顯示虛構績效。',v);node('p','活躍率與58折資格仍待歷史分母及認列規則驗證。',v)}
 if(tab==='members'){node('h2','會員查詢',v);const input=node('input',null,v);input.placeholder='搜尋姓名或會員編號';const list=node('div',null,v);function draw(){list.replaceChildren();let q=input.value.toLowerCase();const ms=members.filter(m=>(m.member_id+' '+(m.display_name||'')).toLowerCase().includes(q));if(!ms.length)node('p','沒有符合的會員',list);for(const m of ms.slice(0,200)){node('div',(m.display_name||m.member_id)+' · '+names[m.member_type]+' · 第'+m.generation+'代',list,'item')}if(ms.length>200)node('p','請縮小搜尋範圍（顯示前200筆）',list)}input.oninput=draw;draw()}
 if(tab==='ranking'){node('h2','各代個人購貨點數（試算）',v);const months=[...new Set(points.map(p=>p.month))].sort().reverse();if(!months.length){node('p','尚無逐月點數',v);return}const mo=node('select',null,v),gen=node('select',null,v),list=node('div',null,v);for(const m of months){const o=node('option',m,mo);o.value=m}for(let i=1;i<=6;i++){const o=node('option','第'+i+'代',gen);o.value=i}function draw(){list.replaceChildren();const groups=new Map();for(const p of points.filter(p=>p.month===mo.value&&p.generation===Number(gen.value)&&p.ppv!==null)){const a=groups.get(p.member_id)||[];a.push(p);groups.set(p.member_id,a)}const ranked=[...groups].filter(([id,a])=>a.length===1&&Number(a[0].ppv)>0).sort((a,b)=>Number(b[1][0].ppv)-Number(a[1][0].ppv)).slice(0,10);for(const [i,[id,a]] of ranked.entries()){const m=members.find(m=>m.member_id===id);node('div',(i+1)+'. '+(m?.display_name||id)+' · '+a[0].ppv+' VP',list,'item')}if(!ranked.length)node('p','無可排名資料',list);node('p','同月跨報表重複者暫排除；點數口徑仍待驗證。',list)}mo.onchange=gen.onchange=draw;draw()}
-if(tab==='sync'){node('h2','資料同步中心',v);for(const [key,label] of Object.entries(names)){const b=batches.find(b=>b.source===key&&b.status==='applied');node('div',label+'：'+(b?new Date(b.captured_at).toLocaleString('zh-TW'):'尚未同步'),v,'item')}mountReportPreview(v);mountCloudDemo(v);node('p','正式匯入與雲端同步尚未啟用。',v);node('p','每日同步額度 '+account.daily_sync_limit+' 次 / AI 額度 '+account.daily_ai_limit+' 次（尚未啟用扣額）',v)}}
+if(tab==='sync'){node('h2','資料同步中心',v);for(const [key,label] of Object.entries(names)){const b=batches.find(b=>b.source===key&&b.status==='applied');node('div',label+'：'+(b?new Date(b.captured_at).toLocaleString('zh-TW'):'尚未同步'),v,'item')}mountSyncJobs(v);mountReportPreview(v);mountCloudDemo(v);node('p','正式匯入與雲端同步尚未啟用。',v);node('p','每日同步額度 '+account.daily_sync_limit+' 次 / AI 額度 '+account.daily_ai_limit+' 次（尚未啟用扣額）',v)}}
 
 'use strict';
 // Local-only XLSX preview. No uploads, no external libraries.
@@ -63,4 +63,19 @@ function mountCloudDemo(v){
  async function run(clearDemo){if(!confirm(clearDemo?'確認清除五筆虛擬會員及其測試紀錄？':'確認建立五筆虛擬會員供跨裝置驗收？'))return;add.disabled=remove.disabled=true;
  try{await req('/rest/v1/rpc/demo_data',{method:'POST',body:JSON.stringify({p_remove:clearDemo})});await load();$('status').textContent=clearDemo?'測試資料已清除':'雲端測試資料已建立，請以手機登入同一帳號。';render()}catch(e){$('status').textContent=e.message}finally{add.disabled=remove.disabled=false}}
  add.onclick=()=>run(false);remove.onclick=()=>run(true);
+}
+
+function mountSyncJobs(v){
+ const panel=node('div',null,v,'item');node('h2','雲端同步任務中心',panel);
+ node('p','目前僅模擬任務紀錄，不啟動瀏覽器、不下載報表、不更新會員、不扣正式同步額度。',panel);
+ const g=node('select',null,panel),m=node('select',null,panel);
+ for(const i of [1,3,6]){const o=node('option','第一至'+i+'代',g);o.value=i}g.value='6';
+ for(const i of [1,3,6,12,24]){const o=node('option','最近'+i+'個月',m);o.value=i}m.value='12';
+ node('p','中文姓名：包含；下線趨勢：仍以官方可見月份為限。',panel);
+ const go=node('button','建立模擬同步任務',panel),refresh=node('button','重新整理紀錄',panel),out=node('div',null,panel);
+ go.hidden=account?.role!=='owner';
+ async function show(){const data=await req('/rest/v1/sync_jobs?select=id,mode,status,requested_at,generations,months,sync_job_reports(source,status)&order=requested_at.desc&limit=10');if(!panel.isConnected)return;out.replaceChildren();if(!data.length)node('p','尚無同步任務',out);for(const j of data){node('h3',(j.mode==='simulation'?'模擬任務':'正式任務')+' · '+new Date(j.requested_at).toLocaleString('zh-TW'),out);node('p','第一至'+j.generations+'代 / '+j.months+'個月 / '+(j.mode==='simulation'&&j.status==='succeeded'?'模擬紀錄完成':j.status),out);for(const r of j.sync_job_reports||[])node('div',names[r.source]+'：'+(r.status==='simulated'?'已建立模擬紀錄':r.status),out,'item')}}
+ async function refreshJobs(){try{await show()}catch(e){if(panel.isConnected){out.replaceChildren();node('p','讀取失敗：'+e.message,out)}}}
+ go.onclick=async()=>{go.disabled=true;try{await req('/rest/v1/rpc/simulate_sync',{method:'POST',body:JSON.stringify({p_generations:Number(g.value),p_months:Number(m.value)})});await show()}catch(e){if(panel.isConnected)node('p','建立失敗：'+e.message+'（請間隔15秒再試）',out)}finally{go.disabled=false}};
+ refresh.onclick=refreshJobs;refreshJobs();
 }
