@@ -251,17 +251,90 @@ function mountCloudDemo(v){
 }
 
 function mountSyncJobs(v){
- const panel=node('div',null,v,'item');node('h2','雲端同步任務中心',panel);
- node('p','目前僅模擬任務紀錄，不啟動瀏覽器、不下載報表、不更新會員、不扣正式同步額度。',panel);
+ const panel=node('div',null,v,'item');
+ node('h2','雲端同步任務中心',panel);
+ node('p','用虛擬任務測試四份報表的結果和重試。這裡只更新模擬紀錄。',panel);
  const g=node('select',null,panel),m=node('select',null,panel);
- for(const i of [1,3,6]){const o=node('option','第一至'+i+'代',g);o.value=i}g.value='6';
- for(const i of [1,3,6,12,24]){const o=node('option','最近'+i+'個月',m);o.value=i}m.value='12';
+ g.setAttribute('aria-label','組織代數');
+ m.setAttribute('aria-label','報表月份');
+ for(const i of [1,3,6]){const o=node('option','第一至'+i+'代',g);o.value=i}
+ for(const i of [1,3,6,12,24]){const o=node('option','最近'+i+'個月',m);o.value=i}
+ g.value='6';
+ m.value='12';
  node('p','中文姓名：包含；下線趨勢：仍以官方可見月份為限。',panel);
- const go=node('button','建立模擬同步任務',panel),refresh=node('button','重新整理紀錄',panel),out=node('div',null,panel);
- go.hidden=account?.role!=='owner';
- async function show(){const data=await req('/rest/v1/sync_jobs?select=id,mode,status,requested_at,generations,months,sync_job_reports(source,status)&order=requested_at.desc&limit=10');if(!panel.isConnected)return;out.replaceChildren();if(!data.length)node('p','尚無同步任務',out);for(const j of data){node('h3',(j.mode==='simulation'?'模擬任務':'正式任務')+' · '+new Date(j.requested_at).toLocaleString('zh-TW'),out);node('p','第一至'+j.generations+'代 / '+j.months+'個月 / '+(j.mode==='simulation'&&j.status==='succeeded'?'模擬紀錄完成':j.status),out);for(const r of j.sync_job_reports||[])node('div',names[r.source]+'：'+(r.status==='simulated'?'已建立模擬紀錄':r.status),out,'item')}}
- async function refreshJobs(){try{await show()}catch(e){if(panel.isConnected){out.replaceChildren();node('p','讀取失敗：'+e.message,out)}}}
- go.onclick=async()=>{go.disabled=true;try{await req('/rest/v1/rpc/simulate_sync',{method:'POST',body:JSON.stringify({p_generations:Number(g.value),p_months:Number(m.value)})});await show()}catch(e){if(panel.isConnected)node('p','建立失敗：'+e.message+'（請間隔15秒再試）',out)}finally{go.disabled=false}};
+ const isOwner=account?.role==='owner';
+ const label=node('label','模擬結果',panel);
+ label.htmlFor='sync-simulation-scenario';
+ const scenario=node('select',null,label);
+ scenario.id=label.htmlFor;
+ node('option','四份報表皆成功',scenario).value='';
+ for(const [source,name] of Object.entries(names))node('option','模擬'+name+'失敗',scenario).value=source;
+ label.hidden=!isOwner;
+ const go=node('button','建立模擬同步任務',panel);
+ const refresh=node('button','重新整理紀錄',panel);
+ const feedback=node('p','',panel);
+ feedback.setAttribute('role','status');
+ const out=node('div',null,panel);
+ go.hidden=!isOwner;
+ let pending=false;
+ let read=0;
+ const statuses={queued:'等待中',running:'處理中',pending:'等待中',succeeded:'成功',failed:'失敗',cancelled:'已取消',simulated:'已建立模擬紀錄'};
+ async function show(){
+  const current=++read;
+  const data=await req('/rest/v1/sync_jobs?select=id,mode,status,requested_at,generations,months,sync_job_reports(source,status,retry_count)&order=requested_at.desc&limit=10');
+  if(current!==read||!panel.isConnected)return;
+  out.replaceChildren();
+  if(!data.length)node('p','尚無同步任務',out);
+  for(const job of data){
+   const simulated=job.mode==='simulation';
+   const reports=job.sync_job_reports||[];
+   const completed=reports.filter(report=>['simulated','succeeded'].includes(report.status)).length;
+   const failed=reports.filter(report=>report.status==='failed').length;
+   node('h3',(simulated?'模擬任務':'正式任務')+' · '+new Date(job.requested_at).toLocaleString('zh-TW'),out);
+   node('p','第一至'+job.generations+'代 / '+job.months+'個月 / '+(simulated&&failed&&completed?'部分成功':statuses[job.status]||job.status),out);
+   if(reports.length)node('p',completed+' 份成功，'+failed+' 份失敗。',out);
+   for(const report of reports){
+    const line=node('div',null,out,'item');
+    const state=report.status==='simulated'&&report.retry_count?'重試成功':statuses[report.status]||report.status;
+    node('div',names[report.source]+'：'+state,line);
+    if(simulated&&report.status==='failed'&&isOwner){
+     const retry=node('button','重試'+names[report.source],line);
+     retry.onclick=async()=>runAction(retry,async()=>{
+      const changed=await req('/rest/v1/rpc/retry_simulated_report',{
+       method:'POST',body:JSON.stringify({p_job_id:job.id,p_source:report.source}),
+      });
+      return changed?names[report.source]+'模擬重試成功。':'這份報表目前無需重試，已更新紀錄。';
+     });
+    }
+   }
+  }
+ }
+ async function refreshJobs(){
+  try{await show()}catch(error){if(panel.isConnected)feedback.textContent='讀取紀錄失敗：'+error.message}
+ }
+ async function runAction(button,action){
+  if(pending)return;
+  pending=true;
+  button.disabled=true;
+  feedback.textContent='處理中…';
+  try{
+   const message=await action();
+   feedback.textContent=message;
+   await refreshJobs();
+  }catch(error){
+   feedback.textContent='操作失敗：'+error.message+(button===go?'（建立任務請間隔 15 秒）':'');
+  }finally{
+   pending=false;
+   button.disabled=false;
+  }
+ }
+ go.onclick=async()=>runAction(go,async()=>{
+  const body={p_generations:Number(g.value),p_months:Number(m.value)};
+  const failedSource=scenario.value;
+  if(failedSource)body.p_failed_source=failedSource;
+  await req('/rest/v1/rpc/'+(failedSource?'simulate_sync_failure':'simulate_sync'),{method:'POST',body:JSON.stringify(body)});
+  return '已建立模擬任務。';
+ });
  if(account?.role==='owner'){
   node('h3','雲端瀏覽器測試',v);
   node('p','測試會開啟並關閉一個空白瀏覽器。每天可執行一次，以台北時間計算。',v);
