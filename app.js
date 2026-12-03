@@ -51,7 +51,7 @@ if(tab==='tools'){
   node('div',label+'：'+(batch?new Date(batch.captured_at).toLocaleString('zh-TW'):'尚未同步'),records,'item');
  }
  mountSyncJobs(tools,quota);
- mountSyncExample(tools,quota,showReceipt);
+ mountSyncExample(v,quota,showReceipt);
  mountReportPreview(tools);
  mountOrgTrendPreview(tools);
  mountCloudDemo(tools);
@@ -611,7 +611,7 @@ function showSyncExampleResults(output,results,onRetry){
 
 function mountSyncExample(v,quota,showReceipt){
  const panel=node('div',null,v,'item');
- node('h2','虛擬報表流程測試',panel);
+ node('h2','Browserbase 雲端測試',panel);
  node('p','取得三份虛擬 Excel 與一份虛擬下線趨勢，解析後顯示結果。',panel);
  const local=node('button','試跑四份虛擬報表',panel);
  const isOwner=Boolean(quota);

@@ -195,6 +195,25 @@ function mountAppDashboard(parent,openReport){
  };
 }
 
+const reportMetricLabels={
+ pv:'個人點數 PV',ppv:'個人購貨點數 PPV',tv:'總購貨點數 TV',
+ gv:'團體點數 GV',qpv:'QPV',qdv:'QDV',ro:'RO',
+};
+
+function reportMonthRows(report,metric){
+ const periods=dashboardPeriods(report,metric);
+ if(!periods.length)return [];
+ return Object.keys(report.months).sort().reverse()
+  .filter(period=>period>=periods[0]&&period<=periods.at(-1))
+  .map(period=>{
+   const [year,month]=period.split('-').map(Number);
+   const previous=month===1?(year-1)+'-12':year+'-'+String(month-1).padStart(2,'0');
+   const value=report.months[period]?.[metric];
+   const prior=report.months[previous]?.[metric];
+   return {period,value,change:Number.isFinite(value)&&Number.isFinite(prior)?value-prior:null};
+  });
+}
+
 function mountDashboardReports(parent,selected){
  const data=readAppDemo();
  node('h1','報表',parent,'app-page-title');
@@ -212,13 +231,32 @@ function mountDashboardReports(parent,selected){
   for(const [source,button] of buttons)button.setAttribute('aria-pressed',String(source===current));
   const info=dashboardSources[current],report=data.reports[current];
   node('h2',info.title,detail);
-  node('p',info.label+' · 模擬資料',detail,'metric-caption');
+  node('p','模擬資料 · 比較同一點數欄位的月度表現',detail,'metric-caption');
+  const metrics=Object.keys(reportMetricLabels).filter(key=>dashboardPeriods(report,key).length);
+  const label=node('label','點數欄位',detail);
+  const select=node('select',null,label);
+  select.setAttribute('aria-label','點數欄位');
+  for(const key of metrics)node('option',reportMetricLabels[key],select).value=key;
+  select.value=metrics.includes(info.metric)?info.metric:metrics[0]??'';
+  select.disabled=!metrics.length;
   const list=node('div',null,detail,'month-results');
-  for(const period of dashboardPeriods(report,info.metric).reverse()){
-   const row=node('div',null,list,'month-row');
-   node('span',period.replace('-','/'),row);
-   node('strong',dashboardNumber.format(report.months[period][info.metric]),row);
+  function drawMonthRows(){
+   list.replaceChildren();
+   const rows=reportMonthRows(report,select.value);
+   if(!rows.length)node('p','這份報表沒有可查閱的點數。',list);
+   for(const {period,value,change} of rows){
+    const row=node('div',null,list,'month-row');
+    node('span',period.replace('-','/'),row);
+    const numbers=node('div',null,row,'report-month-numbers');
+    node('strong',Number.isFinite(value)?dashboardNumber.format(value):'缺值',numbers);
+    if(change!==null){
+     const prefix=change>0?'+':'';
+     node('small','較上月 '+prefix+dashboardNumber.format(change),numbers,change<0?'month-down':'month-change');
+    }
+   }
   }
+  select.onchange=drawMonthRows;
+  drawMonthRows();
  }
  for(const [source,info] of Object.entries(dashboardSources)){
   const button=node('button',info.title,controls);
