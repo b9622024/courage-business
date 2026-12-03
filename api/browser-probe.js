@@ -2,6 +2,151 @@ const SUPABASE = 'https://omruemtmpqtxdoxfflhi.supabase.co';
 const PUBLISHABLE_KEY = "sb_publishable_UnUTiZ-u0K0H8-zrQ5eyoQ_A4rSLYx1";
 const SESSIONS = 'https://api.browserbase.com/v1/sessions';
 
+const APP_ORIGIN = 'https://courage-business.vercel.app';
+const FIXTURE_PAGE = '/examples/sync/fixture.html';
+const fixtures = {
+  preferred: ['preferred.xlsx', 'eefd9d2ff31a2af32a89d747b86b099b4714774ce75dcaca1fcf2c314a489701'],
+  non_supervisor: ['non-supervisor.xlsx', '66141eb1dcd8432282027b6149d02e923f363d34b0833968143f74be38ff96da'],
+  supervisor: ['supervisor.xlsx', '55c308c9c013369099c3f4864fbc253636337cf898dee29ed7520b540fe42f98'],
+  trend: ['trend.tsv', 'f20c451c44141e885025cae8eb64c042cc94bd515878d1049585bf9f04078d47'],
+};
+const { createHash } = require('node:crypto');
+const { performance } = require('node:perf_hooks');
+
+function connectFixtureBrowser(connectUrl){
+  let target;
+  try {
+    target = new URL(connectUrl);
+  } catch {
+    throw new Error('browser_connection_url_invalid');
+  }
+  if (target.origin !== 'wss://connect.browserbase.com' || target.username || target.password) {
+    throw new Error('browser_connection_url_invalid');
+  }
+
+  const socket = new WebSocket(target);
+  let sequence = 0;
+  let pending;
+  let opened = false;
+  let closed = false;
+  let openSocket;
+  let rejectSocket;
+  const ready = new Promise((resolve,reject)=>{
+    openSocket=resolve;
+    rejectSocket=reject;
+  });
+  const timer = setTimeout(()=>stop(opened?'cloud_fixture_timeout':'browser_connection_timeout'),15000);
+
+  function stop(code){
+    if(closed)return;
+    closed=true;
+    clearTimeout(timer);
+    const error=new Error(code);
+    if(!opened)rejectSocket(error);
+    if(pending){
+      pending.reject(error);
+      pending=undefined;
+    }
+    socket.close();
+  }
+
+  socket.addEventListener('open',()=>{
+    opened=true;
+    openSocket();
+  },{once:true});
+  socket.addEventListener('close',()=>stop(opened?'cloud_fixture_failed':'browser_connection_failed'),{once:true});
+  socket.addEventListener('error',()=>stop(opened?'cloud_fixture_failed':'browser_connection_failed'),{once:true});
+  socket.addEventListener('message',({data})=>{
+    if(!pending)return;
+    try{
+      const reply=JSON.parse(data);
+      if(reply.id!==pending.id)return;
+      const {resolve,reject}=pending;
+      pending=undefined;
+      if(reply.error)reject(new Error('cloud_fixture_failed'));
+      else resolve(reply.result);
+    }catch{
+      stop('cloud_fixture_failed');
+    }
+  });
+
+  async function send(method,params,sessionId){
+    await ready;
+    if(closed)throw new Error('cloud_fixture_failed');
+    return new Promise((resolve,reject)=>{
+      const id=++sequence;
+      pending={id,resolve,reject};
+      try{
+        socket.send(JSON.stringify({id,method,params,sessionId}));
+      }catch{
+        stop('cloud_fixture_failed');
+      }
+    });
+  }
+  return {send,close:()=>stop('cloud_fixture_failed')};
+}
+
+async function fetchCloudFixtures(connectUrl,state){
+  const cdp=connectFixtureBrowser(connectUrl);
+  try{
+    const {targetId}=await cdp.send('Target.createTarget',{url:'about:blank'});
+    const {sessionId}=await cdp.send('Target.attachToTarget',{targetId,flatten:true});
+    if(typeof sessionId!=='string'||!sessionId)throw new Error('cloud_fixture_failed');
+    state.connected=true;
+    const nav=await cdp.send('Page.navigate',{url:APP_ORIGIN+FIXTURE_PAGE},sessionId);
+    if(nav.errorText)throw new Error('cloud_fixture_failed');
+
+    const origin=JSON.stringify(APP_ORIGIN), page=JSON.stringify(FIXTURE_PAGE);
+    let onFixturePage=false;
+    for(let attempt=0;attempt<8;attempt++){
+      const reply=await cdp.send('Runtime.evaluate',{
+        expression:'location.origin === '+origin+' && location.pathname === '+page,
+        returnByValue:true,
+      },sessionId).catch(error=>{
+        if(error.message!=='cloud_fixture_failed')throw error;
+        return null;
+      });
+      if(reply?.result?.value===true){
+        onFixturePage=true;
+        break;
+      }
+      await new Promise(resolve=>setTimeout(resolve,350));
+    }
+    if(!onFixturePage)throw new Error('cloud_fixture_page_unverified');
+
+    const paths=JSON.stringify(Object.fromEntries(Object.entries(fixtures).map(([source,[name]])=>[source,'/examples/sync/'+name])));
+    const expression=`(async () => {
+      if (location.origin !== ${origin} || location.pathname !== ${page}) return null;
+      const paths = ${paths};
+      return Object.fromEntries(await Promise.all(Object.entries(paths).map(async ([source, path]) => {
+        try {
+          const reply = await fetch(path, {
+            credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(4500)
+          });
+          if (!reply.ok) return [source, null];
+          const bytes = new Uint8Array(await reply.arrayBuffer());
+          if (!bytes.length || bytes.length > 8192) return [source, null];
+          return [source, btoa(String.fromCharCode(...bytes))];
+        } catch {
+          return [source, null];
+        }
+      })));
+    })()`;
+    const reply=await cdp.send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true},sessionId);
+    const values=reply.result?.value;
+    if(!values||reply.exceptionDetails)throw new Error('cloud_fixture_failed');
+
+    return Object.fromEntries(Object.entries(fixtures).flatMap(([source,[,hash]])=>{
+      const data=values[source];
+      if(typeof data!=='string'||data.length>11000||!/^[A-Za-z0-9+/]+={0,2}$/.test(data))return [];
+      const digest=createHash('sha256').update(Buffer.from(data,'base64')).digest('hex');
+      return digest===hash?[[source,data]]:[];
+    }));
+  }finally{
+    cdp.close();
+  }
+}
+
 async function browserRequest(path, method, body) {
   const response = await fetch(SESSIONS + path, {
     method,
@@ -86,6 +231,9 @@ module.exports = async function handler(req, res) {
   const auth = req.headers.authorization;
   if (!/^Bearer [\w.-]+$/.test(auth ?? '')) return send(401, { code: 'login_required' });
 
+  const mode = req.body?.mode ?? 'blank';
+  if (mode !== 'blank' && mode !== 'cloud_fixtures') return send(400, { code: 'invalid_probe_mode' });
+
   const headers = { apikey: PUBLISHABLE_KEY, Authorization: auth, 'Content-Type': 'application/json' };
   let quota;
   try {
@@ -132,6 +280,12 @@ module.exports = async function handler(req, res) {
   const projectId = process.env.BROWSERBASE_PROJECT_ID;
   let path;
   let diagnostic = 'session_create_failed';
+  const started = performance.now();
+  let acquired = {};
+  const safeDiagnostics = new Set([
+    'browser_connection_url_invalid', 'browser_connection_timeout', 'browser_connection_failed',
+    'cloud_fixture_failed', 'cloud_fixture_timeout', 'cloud_fixture_page_unverified',
+  ]);
   try {
     const session = await browserRequest('', 'POST', {
       projectId,
@@ -141,10 +295,16 @@ module.exports = async function handler(req, res) {
     if (typeof session.id !== 'string' || !session.id) throw new Error('missing_session_id');
     path = '/' + encodeURIComponent(session.id);
     result.created = true;
-    diagnostic = await checkChromium(session.connectUrl);
-    result.connected = diagnostic === 'blank_tab_verified';
-  } catch {
-    // Return only fixed result codes. Provider errors can contain credentials.
+    if (mode === 'cloud_fixtures') {
+      acquired = await fetchCloudFixtures(session.connectUrl, result);
+      diagnostic = Object.keys(acquired).length === Object.keys(fixtures).length
+        ? 'cloud_fixtures_verified' : 'cloud_fixtures_incomplete';
+    } else {
+      diagnostic = await checkChromium(session.connectUrl);
+      result.connected = diagnostic === 'blank_tab_verified';
+    }
+  } catch (error) {
+    if (result.created) diagnostic = safeDiagnostics.has(error.message) ? error.message : 'cloud_fixture_failed';
   } finally {
     if (path) {
       try {
@@ -167,6 +327,11 @@ module.exports = async function handler(req, res) {
     }
   }
   if (result.connected && !result.closed) diagnostic = 'session_close_unverified';
-  const passed = result.created && result.connected && result.closed;
-  return send(passed ? 200 : 502, { code: passed ? 'probe_passed' : 'probe_incomplete', ...result, diagnostic });
+  const filesVerified = mode === 'blank' || Object.keys(acquired).length === Object.keys(fixtures).length;
+  const passed = result.created && result.connected && result.closed && filesVerified;
+  const elapsedMs = result.created ? Math.round(performance.now() - started) : null;
+  return send(passed ? 200 : 502, {
+    code: passed ? 'probe_passed' : 'probe_incomplete', ...result, diagnostic, elapsedMs,
+    ...(mode === 'cloud_fixtures' ? { fixtures: acquired } : {}),
+  });
 };

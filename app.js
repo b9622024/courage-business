@@ -249,21 +249,13 @@ const syncExampleFiles = {
  trend:'trend.tsv',
 };
 
-async function readSyncExample(source,signal){
- const file=syncExampleFiles[source];
- let response;
- try{
-  response=await fetch('/examples/sync/'+file,{signal,credentials:'omit',redirect:'error'});
- }catch{
-  return {source,stage:'取得失敗'};
- }
- if(!response.ok)return {source,stage:'取得失敗'};
+async function parseSyncExample(source,blob){
  try{
   if(source==='trend'){
-   const {rows}=parseOrgTrend(await response.text());
+   const {rows}=parseOrgTrend(await blob.text());
    return {source,stage:'成功',count:rows.length,first:rows.at(-1).period,last:rows[0].period};
   }
-  const report=await previewWorkbook(new File([await response.blob()],file));
+  const report=await previewWorkbook(new File([blob],syncExampleFiles[source]));
   if(report.type!==source||!report.result.length)throw Error('報表類型或內容不符');
   return {source,stage:'成功',count:report.result.length,first:report.months[0],last:report.months.at(-1)};
  }catch{
@@ -271,39 +263,92 @@ async function readSyncExample(source,signal){
  }
 }
 
+async function readSyncExample(source,signal){
+ try{
+  const response=await fetch('/examples/sync/'+syncExampleFiles[source],{signal,credentials:'omit',redirect:'error'});
+  if(response.ok)return parseSyncExample(source,await response.blob());
+ }catch{
+  // A failed download should leave the other reports available.
+ }
+ return {source,stage:'取得失敗'};
+}
+
+function showSyncExampleResults(output,results){
+ for(const {source,stage,count,first,last} of results){
+  const line=node('div',null,output,'item');
+  node('strong',names[source]+'：'+stage,line);
+  if(stage==='成功'){
+   const unit=source==='trend'?' 個月':' 筆虛擬會員';
+   node('div',count+unit+' · '+(first===last?first:first+' 至 '+last),line);
+  }
+ }
+ return results.filter(result=>result.stage==='成功').length+' / '+results.length+' 份已取得並解析。';
+}
+
 function mountSyncExample(v){
  const panel=node('div',null,v,'item');
  node('h2','虛擬報表流程測試',panel);
  node('p','取得三份虛擬 Excel 與一份虛擬下線趨勢，解析後顯示結果。',panel);
- const button=node('button','試跑四份虛擬報表',panel);
+ const local=node('button','試跑四份虛擬報表',panel);
+ const isOwner=account?.role==='owner';
+ const cloud=node('button','用雲端瀏覽器試跑',panel);
+ cloud.hidden=!isOwner;
+ if(isOwner)node('p','雲端試跑只開一個空白 Chromium，並與空白連線測試共用每日一次額度。',panel);
  const feedback=node('p','',panel);
  feedback.setAttribute('role','status');
  const output=node('div',null,panel);
- button.onclick=async()=>{
-  button.disabled=true;
-  feedback.textContent='正在取得並解析虛擬報表…';
+ const sources=Object.keys(syncExampleFiles);
+ async function runExample(work,waiting){
+  local.disabled=cloud.disabled=true;
+  feedback.textContent=waiting;
   output.replaceChildren();
   try{
-   const signal=AbortSignal.timeout(10000);
-   const results=await Promise.all(Object.keys(syncExampleFiles).map(source=>readSyncExample(source,signal)));
-   if(!panel.isConnected)return;
-   const completed=results.filter(result=>result.stage==='成功').length;
-   feedback.textContent=completed+' / '+results.length+' 份已取得並解析。';
-   for(const result of results){
-    const {source,stage,count,first,last}=result;
-    const line=node('div',null,output,'item');
-    node('strong',names[source]+'：'+stage,line);
-    if(stage==='成功'){
-     const unit=source==='trend'?' 個月':' 筆虛擬會員';
-     node('div',count+unit+' · '+(first===last?first:first+' 至 '+last),line);
-    }
-   }
+   const message=await work();
+   if(panel.isConnected)feedback.textContent=message;
   }catch{
-   if(panel.isConnected)feedback.textContent='這次試跑未完成，請再試一次。';
+   if(panel.isConnected)feedback.textContent='這次試跑未完成。';
   }finally{
-   button.disabled=false;
+   local.disabled=cloud.disabled=false;
   }
- };
+ }
+ local.onclick=()=>runExample(async()=>{
+  const signal=AbortSignal.timeout(10000);
+  const results=await Promise.all(sources.map(source=>readSyncExample(source,signal)));
+  return showSyncExampleResults(output,results);
+ },'正在取得並解析虛擬報表…');
+ cloud.onclick=()=>runExample(async()=>{
+  const response=await fetch('/api/browser-probe',{
+   method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+   cache:'no-store',body:JSON.stringify({mode:'cloud_fixtures'}),
+  });
+  const result=await response.json();
+  const messages={
+   login_required:'登入已失效，請重新登入。',
+   owner_required:'此功能限已開通的管理員。',
+   daily_limit_reached:'今天的雲端測試額度已用完。',
+   browserbase_not_configured:'正式環境缺少 Browserbase 設定。',
+   session_create_failed:'無法建立雲端瀏覽器。',
+   browser_connection_url_invalid:'雲端瀏覽器的連線地址無法使用。',
+   browser_connection_timeout:'等待 Chromium 連線逾時。',
+   browser_connection_failed:'Chromium 連線失敗。',
+   cloud_fixture_timeout:'等待雲端讀取虛擬檔案逾時。',
+   cloud_fixture_page_unverified:'雲端瀏覽器未能確認已開啟本網站的虛擬測試頁。',
+   cloud_fixture_failed:'雲端瀏覽器無法讀取虛擬檔案。',
+   cloud_fixtures_incomplete:'部分檔案未取得或未通過完整性檢查。',
+   session_close_unverified:'尚未確認工作階段關閉。',
+  };
+  if(!result.created)return messages[result.code]||messages[result.diagnostic]||'暫時無法開始雲端試跑。';
+  const results=await Promise.all(sources.map(async source=>{
+   const data=result.fixtures?.[source];
+   if(typeof data!=='string')return {source,stage:'取得未確認'};
+   const bytes=Uint8Array.from(atob(data),character=>character.charCodeAt(0));
+   return parseSyncExample(source,new Blob([bytes]));
+  }));
+  const summary=showSyncExampleResults(output,results);
+  const elapsed=Number.isFinite(result.elapsedMs)?' 從請求建立到本次檢查結束約 '+(result.elapsedMs/1000).toFixed(1)+' 秒。':'';
+  const closed=result.closed?'工作階段已確認關閉。':'工作階段關閉未確認。';
+  return summary+' '+(messages[result.diagnostic]||'')+closed+elapsed;
+ },'正在啟動雲端瀏覽器並取得虛擬報表…');
 }
 
 function mountCloudDemo(v){
