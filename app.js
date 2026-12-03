@@ -1,20 +1,50 @@
 'use strict';
 const URL_BASE='https://omruemtmpqtxdoxfflhi.supabase.co', KEY="sb_publishable_UnUTiZ-u0K0H8-zrQ5eyoQ_A4rSLYx1";
 const $=id=>document.getElementById(id);
-let token=null,owner=null,account=null,tab='overview',members=[],points=[],batches=[];
+let token=null,owner=null,account=null,tab='sync',members=[],points=[],batches=[];
 function node(tag,text,parent,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;if(parent)parent.append(n);return n}
 async function req(path,options={}){const headers={apikey:KEY,'Content-Type':'application/json',...options.headers};if(token)headers.Authorization='Bearer '+token;const res=await fetch(URL_BASE+path,{...options,headers,cache:'no-store'});if(!res.ok)throw Error('服務請求失敗（'+res.status+'）');return res.json()}
 async function rows(table,query){let out=[];for(let offset=0;offset<100000;offset+=500){const a=await req('/rest/v1/'+table+'?'+query+'&limit=500&offset='+offset);out.push(...a);if(a.length<500)return out}throw Error('資料量超過本版讀取限制')}
-function clear(){token=null;owner=null;account=null;members=[];points=[];batches=[];$('view').replaceChildren();$('identity').textContent='';$('app').hidden=true;$('login').hidden=false}
+function clear(){token=null;owner=null;account=null;tab='sync';$('other-features').open=false;$('account-menu').open=false;members=[];points=[];batches=[];$('view').replaceChildren();$('identity').textContent='';$('app').hidden=true;$('login').hidden=false}
 $('form').addEventListener('submit',async e=>{e.preventDefault();const b=e.submitter;b.disabled=true;$('status').textContent='登入中…';try{const r=await req('/auth/v1/token?grant_type=password',{method:'POST',body:JSON.stringify({email:$('email').value,password:$('password').value})});token=r.access_token;owner=r.user.id;const a=await req('/rest/v1/accounts?select=enabled,role,daily_sync_limit,daily_ai_limit&user_id=eq.'+encodeURIComponent(owner));account=a[0];if(!account?.enabled)throw Error('帳號尚未開通');$('password').value='';$('identity').textContent=r.user.email+' / '+(account.role==='owner'?'管理員':'夥伴');await load();$('login').hidden=true;$('app').hidden=false;$('status').textContent='';render()}catch(err){clear();$('status').textContent=err.message}finally{$('password').value='';b.disabled=false}});
 $('logout').onclick=async()=>{try{await req('/auth/v1/logout',{method:'POST'}).catch(()=>{})}finally{clear();$('status').textContent='已登出'}};
-document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;render()});
+document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{
+ tab=b.dataset.tab;
+ $('other-features').open=false;
+ render();
+ $('view').focus();
+});
 async function load(){const filter='owner_id=eq.'+encodeURIComponent(owner);[members,points,batches]=await Promise.all([rows('members','select=member_id,display_name,member_type,generation,rank_label&'+filter+'&order=member_id'),rows('monthly_points','select=member_id,month,source,ppv,tv,generation&'+filter+'&order=month,member_id,source'),rows('import_batches','select=source,status,captured_at&'+filter+'&order=captured_at.desc,id')])}
 const names={preferred:'優惠顧客',non_supervisor:'非督導',supervisor:'督導',trend:'下線趨勢'};
-function render(){const v=$('view');v.replaceChildren();if(tab==='overview'){node('h2','經營總覽',v);if(members.some(m=>m.member_id.startsWith('DEMO-CB-')))node('p','目前為虛擬測試資料，非真實績效。',v);const grid=node('div',null,v,'cards');for(const [label,count] of [['會員總數',members.length],...Object.keys(names).slice(0,3).map(k=>[names[k],members.filter(m=>m.member_type===k).length])]){const c=node('div',label,grid,'card');node('strong',count,c)}node('p',batches.length?'已取得報表紀錄：'+batches.length:'尚未匯入資料，不顯示虛構績效。',v);node('p','活躍率與58折資格仍待歷史分母及認列規則驗證。',v)}
+function render(){
+ const v=$('view'),tools=$('sync-tools');
+ v.replaceChildren();
+ tools.replaceChildren();
+ tools.hidden=tab!=='sync';
+ $('sync-home').hidden=tab==='sync';
+ document.querySelectorAll('nav [data-tab]').forEach(button=>{
+  if(button.dataset.tab===tab)button.setAttribute('aria-current','page');
+  else button.removeAttribute('aria-current');
+ });
+ if(tab==='overview'){node('h2','經營總覽',v);if(members.some(m=>m.member_id.startsWith('DEMO-CB-')))node('p','目前為虛擬測試資料，非真實績效。',v);const grid=node('div',null,v,'cards');for(const [label,count] of [['會員總數',members.length],...Object.keys(names).slice(0,3).map(k=>[names[k],members.filter(m=>m.member_type===k).length])]){const c=node('div',label,grid,'card');node('strong',count,c)}node('p',batches.length?'已取得報表紀錄：'+batches.length:'尚未匯入資料，不顯示虛構績效。',v);node('p','活躍率與58折資格仍待歷史分母及認列規則驗證。',v)}
 if(tab==='members'){node('h2','會員查詢',v);const input=node('input',null,v);input.placeholder='搜尋姓名或會員編號';const list=node('div',null,v);function draw(){list.replaceChildren();let q=input.value.toLowerCase();const ms=members.filter(m=>(m.member_id+' '+(m.display_name||'')).toLowerCase().includes(q));if(!ms.length)node('p','沒有符合的會員',list);for(const m of ms.slice(0,200)){node('div',(m.display_name||m.member_id)+' · '+names[m.member_type]+' · 第'+m.generation+'代',list,'item')}if(ms.length>200)node('p','請縮小搜尋範圍（顯示前200筆）',list)}input.oninput=draw;draw()}
 if(tab==='ranking'){node('h2','各代個人購貨點數（試算）',v);const months=[...new Set(points.map(p=>p.month))].sort().reverse();if(!months.length){node('p','尚無逐月點數',v);return}const mo=node('select',null,v),gen=node('select',null,v),list=node('div',null,v);for(const m of months){const o=node('option',m,mo);o.value=m}for(let i=1;i<=6;i++){const o=node('option','第'+i+'代',gen);o.value=i}function draw(){list.replaceChildren();const groups=new Map();for(const p of points.filter(p=>p.month===mo.value&&p.generation===Number(gen.value)&&p.ppv!==null)){const a=groups.get(p.member_id)||[];a.push(p);groups.set(p.member_id,a)}const ranked=[...groups].filter(([id,a])=>a.length===1&&Number(a[0].ppv)>0).sort((a,b)=>Number(b[1][0].ppv)-Number(a[1][0].ppv)).slice(0,10);for(const [i,[id,a]] of ranked.entries()){const m=members.find(m=>m.member_id===id);node('div',(i+1)+'. '+(m?.display_name||id)+' · '+a[0].ppv+' VP',list,'item')}if(!ranked.length)node('p','無可排名資料',list);node('p','同月跨報表重複者暫排除；點數口徑仍待驗證。',list)}mo.onchange=gen.onchange=draw;draw()}
-if(tab==='sync'){node('h2','資料同步中心',v);for(const [key,label] of Object.entries(names)){const b=batches.find(b=>b.source===key&&b.status==='applied');node('div',label+'：'+(b?new Date(b.captured_at).toLocaleString('zh-TW'):'尚未同步'),v,'item')}const quota=mountBrowserProbeQuota(v);const showReceipt=mountSyncFixtureReceipt(v,quota);mountSyncJobs(v,quota);mountSyncExample(v,quota,showReceipt);mountReportPreview(v);mountOrgTrendPreview(v);mountCloudDemo(v);node('p','正式匯入與雲端同步尚未啟用。',v);node('p','每日同步額度 '+account.daily_sync_limit+' 次 / AI 額度 '+account.daily_ai_limit+' 次（尚未啟用扣額）',v)}}
+if(tab==='sync'){
+ const quota=mountBrowserProbeQuota(tools);
+ const showReceipt=mountSyncFixtureReceipt(v,quota,tools);
+ const records=node('div',null,tools,'item');
+ node('h3','正式報表更新紀錄',records);
+ for(const [source,label] of Object.entries(names)){
+  const batch=batches.find(item=>item.source===source&&item.status==='applied');
+  node('div',label+'：'+(batch?new Date(batch.captured_at).toLocaleString('zh-TW'):'尚未同步'),records,'item');
+ }
+ mountSyncJobs(tools,quota);
+ mountSyncExample(tools,quota,showReceipt);
+ mountReportPreview(tools);
+ mountOrgTrendPreview(tools);
+ mountCloudDemo(tools);
+}
+}
 
 'use strict';
 // Local-only XLSX preview. No uploads, no external libraries.
@@ -371,18 +401,34 @@ async function saveSyncFixtureSummary(reports){
  });
 }
 
-function mountSyncFixtureReceipt(v,quota){
- if(account?.role!=='owner')return;
- const panel=node('div',null,v,'item');
- node('h2','虛擬報表匯入驗收',panel);
- node('p','從雲端取得四份虛擬報表後，直接儲存到你的驗收區。',panel);
- const actions=node('div',null,panel,'bar');
- const sync=quota?node('button','一鍵同步（虛擬驗收）',actions):null;
+function mountSyncFixtureReceipt(v,quota,tools){
+ const panel=node('section',null,v,'sync-hero');
+ panel.setAttribute('aria-labelledby','sync-title');
+ const title=node('h1','報表同步',panel);
+ title.id='sync-title';
+ if(account?.role!=='owner'){
+  node('p','同步由管理員執行。',panel);
+  return;
+ }
+ node('p','一鍵取得四份報表。現階段使用虛擬資料驗收。',panel,'sync-intro');
+ const sync=quota?node('button','一鍵同步',panel,'primary-sync'):null;
+ const hint=node('p','',panel,'sync-hint');
+ hint.setAttribute('aria-live','polite');
+ const status=node('p','',panel,'sync-status');
+ const toolsPanel=node('div',null,tools,'item');
+ node('h3','虛擬報表匯入驗收',toolsPanel);
+ const actions=node('div',null,toolsPanel,'bar');
  const save=node('button','試跑並匯入虛擬報表',actions);
  const refresh=node('button','重新讀取驗收紀錄',actions);
- const status=node('p','',panel);
+ const check=node('button','查詢同步結果',panel,'secondary-sync');
+ check.hidden=true;
  status.setAttribute('role','status');
- const output=node('div',null,panel);
+ const reports=node('section',null,v,'report-section');
+ reports.setAttribute('aria-labelledby','report-title');
+ const reportTitle=node('h2','四份報表',reports);
+ reportTitle.id='report-title';
+ const stamp=node('p','尚無虛擬同步紀錄',reports,'report-stamp');
+ const output=node('div',null,reports);
  let busy=false;
  let hasReceipt=false;
  const date=new Intl.DateTimeFormat('zh-TW',{
@@ -393,27 +439,43 @@ function mountSyncFixtureReceipt(v,quota){
  function draw(receipt){
   if(!panel.isConnected||(!receipt&&hasReceipt))return;
   output.replaceChildren();
-  if(!receipt){
-   node('p','尚未儲存虛擬驗收紀錄。',output);
-   return;
+  const cards=node('div',null,output,'report-grid');
+  const highlights={preferred:'pv',non_supervisor:'ppv',supervisor:'tv',trend:'tv'};
+  for(const source of Object.keys(syncExampleFiles)){
+   const card=node('article',null,cards,'report-card');
+   node('h3',names[source],card);
+   const report=receipt?.summary[source];
+   if(!report){
+    node('p','待同步',card,'report-stamp');
+    continue;
+   }
+   const month=Object.keys(report.months).sort().at(-1);
+   const metric=highlights[source];
+   const value=report.months[month][metric];
+   node('strong',value==null?'缺值':number.format(value),card,'report-value');
+   node('p',month+' · '+labels[metric],card,'report-stamp');
   }
+  if(!receipt)return;
   hasReceipt=true;
-  node('p','虛擬驗收資料，儲存於台北時間 '+date.format(new Date(receipt.savedAt))+'。',output);
+  stamp.textContent='最近驗收紀錄：'+date.format(new Date(receipt.savedAt))+'（台北時間）';
+  const detail=node('details',null,output,'report-detail');
+  node('summary','查看月度明細',detail);
   for(const source of Object.keys(syncExampleFiles)){
    const report=receipt.summary[source];
-   node('h3',names[source]+' · '+report.count+(source==='trend'?' 個月':' 筆虛擬會員'),output);
+   node('h3',names[source]+' · '+report.count+(source==='trend'?' 個月':' 筆虛擬會員'),detail);
    for(const month of Object.keys(report.months).sort().reverse()){
     const metrics=Object.entries(report.months[month]).map(([metric,value])=>
      labels[metric]+' '+(value===null?'缺值':number.format(value))
     );
-    node('div',month+' · '+metrics.join(' / '),output,'item');
+    node('div',month+' · '+metrics.join(' / '),detail,'item');
    }
   }
  }
+ draw(null);
  async function run(message,job){
   if(busy)return;
   busy=true;
-  save.disabled=refresh.disabled=true;
+  save.disabled=refresh.disabled=check.disabled=true;
   status.textContent=message;
   try{
    const result=await job();
@@ -422,13 +484,20 @@ function mountSyncFixtureReceipt(v,quota){
    if(panel.isConnected)status.textContent='無法完成驗收，請稍後再試。';
   }finally{
    busy=false;
-   save.disabled=refresh.disabled=false;
+   save.disabled=refresh.disabled=check.disabled=false;
   }
  }
  refresh.onclick=()=>run('正在讀取驗收紀錄…',async()=>{
   const receipt=await req('/rest/v1/rpc/read_sync_fixture_receipt',{method:'POST',body:'{}'});
   draw(receipt);
+  if(receipt)check.hidden=true;
   return '';
+ });
+ check.onclick=()=>run('正在查詢同步結果…',async()=>{
+  const receipt=await req('/rest/v1/rpc/read_sync_fixture_receipt',{method:'POST',body:'{}'});
+  draw(receipt);
+  check.hidden=Boolean(receipt);
+  return receipt?'已讀取驗收紀錄。':'目前沒有驗收紀錄，可以稍後再查。';
  });
  save.onclick=()=>run('正在取得並解析四份虛擬報表…',async()=>{
   const signal=AbortSignal.timeout(10000);
@@ -440,12 +509,19 @@ function mountSyncFixtureReceipt(v,quota){
   draw(receipt);
   return receipt.inserted?'四份虛擬報表的摘要已儲存。':'相同版本已儲存，已載入原驗收紀錄。';
  });
- if(sync)quota.bind(sync,()=>run('後台正在取得四份虛擬報表…',async()=>{
-  const response=await fetch('/api/browser-probe',{
-   method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
-   cache:'no-store',body:JSON.stringify({mode:'cloud_sync'}),
-  });
-  const result=await response.json();
+ if(sync)quota.bind(sync,()=>run('正在同步四份報表…',async()=>{
+  check.hidden=true;
+  let result;
+  try{
+   const response=await fetch('/api/browser-probe',{
+    method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+    cache:'no-store',signal:AbortSignal.timeout(65000),body:JSON.stringify({mode:'cloud_sync'}),
+   });
+   result=await response.json();
+  }catch{
+   check.hidden=false;
+   return '同步連線中斷，請先查詢同步結果。';
+  }
   if(result.code==='sync_saved'&&result.saved===true){
    draw(result.receipt);
    return result.receipt.inserted?'一鍵同步完成，四份虛擬報表摘要已儲存。':'一鍵同步完成，已載入同版本的驗收紀錄。';
@@ -455,19 +531,20 @@ function mountSyncFixtureReceipt(v,quota){
    owner_required:'此功能限已開通的管理員。',
    daily_limit_reached:'今天的雲端測試額度已用完。',
    browserbase_not_configured:'正式環境缺少 Browserbase 設定。',
-   sync_save_unverified:'四份已取得，尚未確認是否儲存成功。先按「重新讀取驗收紀錄」，即可查詢而不必再開瀏覽器。',
+   sync_save_unverified:'已取得四份報表，儲存結果待確認。',
    session_close_unverified:'工作階段關閉尚未確認，這次未進入儲存。',
    browser_connection_timeout:'等待 Chromium 連線逾時。',
    browser_connection_failed:'Chromium 連線失敗。',
    cloud_fixture_page_unverified:'雲端瀏覽器未能開啟虛擬測試頁。',
   };
+  if(result.code==='sync_save_unverified')check.hidden=false;
   if(messages[result.code]||messages[result.diagnostic])return messages[result.code]||messages[result.diagnostic];
   if(Array.isArray(result.received)){
    const missing=Object.keys(syncExampleFiles).filter(source=>!result.received.includes(source));
    if(missing.length)return '這次未儲存。尚未取得：'+missing.map(source=>names[source]).join('、')+'。';
   }
   return '無法完成一鍵同步。';
- }));
+ }),hint);
  refresh.onclick();
  return draw;
 }
@@ -506,12 +583,15 @@ function mountBrowserProbeQuota(v){
  status.setAttribute('role','status');
  const refreshButton=node('button','更新額度',panel);
  const buttons=[];
- let available=null, running=false, request=0;
+ let available=null, running=false, request=0, resetLabel='';
  const formatted=new Intl.DateTimeFormat('zh-TW',{
   timeZone:'Asia/Taipei',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23',
  });
  function updateButtons(){
-  for(const button of buttons)button.disabled=running||available===false;
+  for(const {button,hint} of buttons){
+   button.disabled=running||available===false;
+   if(hint)hint.textContent=available===false?'今日測試額度已用完。'+resetLabel+'（台北時間）重設。':'';
+  }
  }
  async function refresh(){
   const current=++request;
@@ -522,7 +602,8 @@ function mountBrowserProbeQuota(v){
    const reset=new Date(result.resetsAt);
    if(typeof result.available!=='boolean'||Number.isNaN(reset.valueOf()))throw Error('invalid quota');
    available=result.available;
-   status.textContent=(available?'今日可再測 1 次。':'今日已用完。')+' 台北時間 '+formatted.format(reset)+' 重設。';
+   resetLabel=formatted.format(reset);
+   status.textContent=(available?'今日可再測 1 次。':'今日已用完。')+' 台北時間 '+resetLabel+' 重設。';
   }catch{
    if(current!==request||!panel.isConnected)return;
    available=null;
@@ -537,8 +618,8 @@ function mountBrowserProbeQuota(v){
  refreshButton.onclick=refresh;
  refresh();
  return {
-  bind(button,action){
-   buttons.push(button);
+  bind(button,action,hint){
+   buttons.push({button,hint});
    updateButtons();
    button.onclick=async()=>{
     if(running||available===false)return;
