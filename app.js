@@ -77,5 +77,37 @@ function mountSyncJobs(v){
  async function show(){const data=await req('/rest/v1/sync_jobs?select=id,mode,status,requested_at,generations,months,sync_job_reports(source,status)&order=requested_at.desc&limit=10');if(!panel.isConnected)return;out.replaceChildren();if(!data.length)node('p','尚無同步任務',out);for(const j of data){node('h3',(j.mode==='simulation'?'模擬任務':'正式任務')+' · '+new Date(j.requested_at).toLocaleString('zh-TW'),out);node('p','第一至'+j.generations+'代 / '+j.months+'個月 / '+(j.mode==='simulation'&&j.status==='succeeded'?'模擬紀錄完成':j.status),out);for(const r of j.sync_job_reports||[])node('div',names[r.source]+'：'+(r.status==='simulated'?'已建立模擬紀錄':r.status),out,'item')}}
  async function refreshJobs(){try{await show()}catch(e){if(panel.isConnected){out.replaceChildren();node('p','讀取失敗：'+e.message,out)}}}
  go.onclick=async()=>{go.disabled=true;try{await req('/rest/v1/rpc/simulate_sync',{method:'POST',body:JSON.stringify({p_generations:Number(g.value),p_months:Number(m.value)})});await show()}catch(e){if(panel.isConnected)node('p','建立失敗：'+e.message+'（請間隔15秒再試）',out)}finally{go.disabled=false}};
+ if(account?.role==='owner'){
+  node('h3','雲端瀏覽器測試',v);
+  node('p','測試會開啟並關閉一個空白瀏覽器。每天可執行一次，以台北時間計算。',v);
+  const probe=node('button','測試雲端瀏覽器',v);
+  const report=node('p','',v);
+  report.setAttribute('role','status');
+  probe.onclick=async()=>{
+   probe.disabled=true;
+   report.textContent='正在驗證空白瀏覽器連線與關閉狀態…';
+   try{
+    const response=await fetch('/api/browser-probe',{
+     method:'POST',headers:{Authorization:'Bearer '+token},cache:'no-store',
+    });
+    const result=await response.json();
+    const messages={
+     login_required:'登入已失效，請重新登入。',
+     owner_required:'此功能限已開通的管理員。',
+     browserbase_not_configured:'正式環境缺少 Browserbase 設定。',
+     daily_limit_reached:'今天的測試額度已用完。',
+     probe_passed:'空白瀏覽器已建立、成功連線並確認關閉。',
+    };
+    report.textContent=messages[result.code]||'測試尚未通過，請查看部署狀態。';
+    if(result.code==='probe_incomplete'){
+     report.textContent='建立 '+(result.created?'成功':'未確認')+'、連線 '+(result.connected?'成功':'未確認')+'、關閉 '+(result.closed?'已確認':'未確認')+'。';
+    }
+   }catch{
+    report.textContent='目前無法取得測試結果。';
+   }finally{
+    probe.disabled=false;
+   }
+  };
+ }
  refresh.onclick=refreshJobs;refreshJobs();
 }

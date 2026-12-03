@@ -22,5 +22,10 @@
         }
       ]
     }
-  ]
+  ],
+  "functions": {
+    "api/browser-probe.js": {
+      "maxDuration": 60
+    }
+  }
 }
