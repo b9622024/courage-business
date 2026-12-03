@@ -14,17 +14,26 @@ const fixtures = {
 const { createHash } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
 
-function connectFixtureBrowser(connectUrl){
-  let target;
+const CONNECT_ORIGIN = 'wss://connect.browserbase.com';
+
+function resolveBrowserConnection(session, apiKey) {
   try {
-    target = new URL(connectUrl);
+    const target = new URL(session.connectUrl);
+    if (target.origin === CONNECT_ORIGIN && !target.username && !target.password && !target.hash) {
+      return target;
+    }
   } catch {
-    throw new Error('browser_connection_url_invalid');
-  }
-  if (target.origin !== 'wss://connect.browserbase.com' || target.username || target.password) {
-    throw new Error('browser_connection_url_invalid');
+    // Some session responses may lack a usable connection URL.
   }
 
+  // Use Browserbase's documented connection URL for the same, newly created session.
+  const target = new URL(CONNECT_ORIGIN);
+  target.searchParams.set('sessionId', session.id);
+  target.searchParams.set('apiKey', apiKey);
+  return target;
+}
+
+function connectFixtureBrowser(target){
   const socket = new WebSocket(target);
   let sequence = 0;
   let pending;
@@ -87,8 +96,8 @@ function connectFixtureBrowser(connectUrl){
   return {send,close:()=>stop('cloud_fixture_failed')};
 }
 
-async function fetchCloudFixtures(connectUrl,state){
-  const cdp=connectFixtureBrowser(connectUrl);
+async function fetchCloudFixtures(target,state){
+  const cdp=connectFixtureBrowser(target);
   try{
     const {targetId}=await cdp.send('Target.createTarget',{url:'about:blank'});
     const {sessionId}=await cdp.send('Target.attachToTarget',{targetId,flatten:true});
@@ -163,17 +172,7 @@ async function browserRequest(path, method, body) {
   return response.json();
 }
 
-async function checkChromium(connectUrl) {
-  let target;
-  try {
-    target = new URL(connectUrl);
-  } catch {
-    return 'browser_connection_url_invalid';
-  }
-  if (target.origin !== 'wss://connect.browserbase.com' || target.username || target.password) {
-    return 'browser_connection_url_invalid';
-  }
-
+async function checkChromium(target) {
   return new Promise(resolve => {
     const socket = new WebSocket(target);
     let opened = false;
@@ -298,12 +297,13 @@ module.exports = async function handler(req, res) {
     if (typeof session.id !== 'string' || !session.id) throw new Error('missing_session_id');
     path = '/' + encodeURIComponent(session.id);
     result.created = true;
+    const connection = resolveBrowserConnection(session, process.env.BROWSERBASE_API_KEY);
     if (mode !== 'blank') {
-      acquired = await fetchCloudFixtures(session.connectUrl, result);
+      acquired = await fetchCloudFixtures(connection, result);
       diagnostic = Object.keys(acquired).length === Object.keys(fixtures).length
         ? 'cloud_fixtures_verified' : 'cloud_fixtures_incomplete';
     } else {
-      diagnostic = await checkChromium(session.connectUrl);
+      diagnostic = await checkChromium(connection);
       result.connected = diagnostic === 'blank_tab_verified';
     }
   } catch (error) {
