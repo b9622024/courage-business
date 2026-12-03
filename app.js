@@ -14,7 +14,7 @@ const names={preferred:'優惠顧客',non_supervisor:'非督導',supervisor:'督
 function render(){const v=$('view');v.replaceChildren();if(tab==='overview'){node('h2','經營總覽',v);if(members.some(m=>m.member_id.startsWith('DEMO-CB-')))node('p','目前為虛擬測試資料，非真實績效。',v);const grid=node('div',null,v,'cards');for(const [label,count] of [['會員總數',members.length],...Object.keys(names).slice(0,3).map(k=>[names[k],members.filter(m=>m.member_type===k).length])]){const c=node('div',label,grid,'card');node('strong',count,c)}node('p',batches.length?'已取得報表紀錄：'+batches.length:'尚未匯入資料，不顯示虛構績效。',v);node('p','活躍率與58折資格仍待歷史分母及認列規則驗證。',v)}
 if(tab==='members'){node('h2','會員查詢',v);const input=node('input',null,v);input.placeholder='搜尋姓名或會員編號';const list=node('div',null,v);function draw(){list.replaceChildren();let q=input.value.toLowerCase();const ms=members.filter(m=>(m.member_id+' '+(m.display_name||'')).toLowerCase().includes(q));if(!ms.length)node('p','沒有符合的會員',list);for(const m of ms.slice(0,200)){node('div',(m.display_name||m.member_id)+' · '+names[m.member_type]+' · 第'+m.generation+'代',list,'item')}if(ms.length>200)node('p','請縮小搜尋範圍（顯示前200筆）',list)}input.oninput=draw;draw()}
 if(tab==='ranking'){node('h2','各代個人購貨點數（試算）',v);const months=[...new Set(points.map(p=>p.month))].sort().reverse();if(!months.length){node('p','尚無逐月點數',v);return}const mo=node('select',null,v),gen=node('select',null,v),list=node('div',null,v);for(const m of months){const o=node('option',m,mo);o.value=m}for(let i=1;i<=6;i++){const o=node('option','第'+i+'代',gen);o.value=i}function draw(){list.replaceChildren();const groups=new Map();for(const p of points.filter(p=>p.month===mo.value&&p.generation===Number(gen.value)&&p.ppv!==null)){const a=groups.get(p.member_id)||[];a.push(p);groups.set(p.member_id,a)}const ranked=[...groups].filter(([id,a])=>a.length===1&&Number(a[0].ppv)>0).sort((a,b)=>Number(b[1][0].ppv)-Number(a[1][0].ppv)).slice(0,10);for(const [i,[id,a]] of ranked.entries()){const m=members.find(m=>m.member_id===id);node('div',(i+1)+'. '+(m?.display_name||id)+' · '+a[0].ppv+' VP',list,'item')}if(!ranked.length)node('p','無可排名資料',list);node('p','同月跨報表重複者暫排除；點數口徑仍待驗證。',list)}mo.onchange=gen.onchange=draw;draw()}
-if(tab==='sync'){node('h2','資料同步中心',v);for(const [key,label] of Object.entries(names)){const b=batches.find(b=>b.source===key&&b.status==='applied');node('div',label+'：'+(b?new Date(b.captured_at).toLocaleString('zh-TW'):'尚未同步'),v,'item')}const quota=mountBrowserProbeQuota(v);mountSyncJobs(v,quota);mountSyncExample(v,quota);mountSyncFixtureReceipt(v);mountReportPreview(v);mountOrgTrendPreview(v);mountCloudDemo(v);node('p','正式匯入與雲端同步尚未啟用。',v);node('p','每日同步額度 '+account.daily_sync_limit+' 次 / AI 額度 '+account.daily_ai_limit+' 次（尚未啟用扣額）',v)}}
+if(tab==='sync'){node('h2','資料同步中心',v);for(const [key,label] of Object.entries(names)){const b=batches.find(b=>b.source===key&&b.status==='applied');node('div',label+'：'+(b?new Date(b.captured_at).toLocaleString('zh-TW'):'尚未同步'),v,'item')}const quota=mountBrowserProbeQuota(v);mountSyncJobs(v,quota);const showReceipt=mountSyncFixtureReceipt(v);mountSyncExample(v,quota,showReceipt);mountReportPreview(v);mountOrgTrendPreview(v);mountCloudDemo(v);node('p','正式匯入與雲端同步尚未啟用。',v);node('p','每日同步額度 '+account.daily_sync_limit+' 次 / AI 額度 '+account.daily_ai_limit+' 次（尚未啟用扣額）',v)}}
 
 'use strict';
 // Local-only XLSX preview. No uploads, no external libraries.
@@ -263,6 +263,13 @@ function summarizeFixturePoints(report){
  return {count:report.result.length,months};
 }
 
+async function saveSyncFixtureSummary(reports){
+ const summary=Object.fromEntries(reports.map(report=>[report.source,report.summary]));
+ return req('/rest/v1/rpc/save_sync_fixture_receipt',{
+  method:'POST',body:JSON.stringify({p_summary:summary}),
+ });
+}
+
 function mountSyncFixtureReceipt(v){
  if(account?.role!=='owner')return;
  const panel=node('div',null,v,'item');
@@ -275,18 +282,20 @@ function mountSyncFixtureReceipt(v){
  status.setAttribute('role','status');
  const output=node('div',null,panel);
  let busy=false;
+ let hasReceipt=false;
  const date=new Intl.DateTimeFormat('zh-TW',{
   timeZone:'Asia/Taipei',dateStyle:'medium',timeStyle:'short',
  });
  const number=new Intl.NumberFormat('zh-TW',{maximumFractionDigits:4});
  const labels={pv:'PV',ppv:'PPV',gv:'GV',tv:'TV',qpv:'QPV',qdv:'QDV',ro:'RO'};
  function draw(receipt){
-  if(!panel.isConnected)return;
+  if(!panel.isConnected||(!receipt&&hasReceipt))return;
   output.replaceChildren();
   if(!receipt){
    node('p','尚未儲存虛擬驗收紀錄。',output);
    return;
   }
+  hasReceipt=true;
   node('p','虛擬驗收資料，儲存於台北時間 '+date.format(new Date(receipt.savedAt))+'。',output);
   for(const source of Object.keys(syncExampleFiles)){
    const report=receipt.summary[source];
@@ -325,14 +334,12 @@ function mountSyncFixtureReceipt(v){
   const failed=reports.filter(report=>report.stage!=='成功');
   if(failed.length)return '未儲存。'+failed.map(report=>names[report.source]+' '+report.stage).join('、')+'。';
   if(!panel.isConnected)return '';
-  const summary=Object.fromEntries(reports.map(report=>[report.source,report.summary]));
-  const receipt=await req('/rest/v1/rpc/save_sync_fixture_receipt',{
-   method:'POST',body:JSON.stringify({p_summary:summary}),
-  });
+  const receipt=await saveSyncFixtureSummary(reports);
   draw(receipt);
   return receipt.inserted?'四份虛擬報表的摘要已儲存。':'相同版本已儲存，已載入原驗收紀錄。';
  });
  refresh.onclick();
+ return draw;
 }
 
 async function parseSyncExample(source,blob){
@@ -461,7 +468,7 @@ function showSyncExampleResults(output,results,onRetry){
  return results.filter(result=>result.stage==='成功').length+' / '+results.length+' 份已取得並解析。';
 }
 
-function mountSyncExample(v,quota){
+function mountSyncExample(v,quota,showReceipt){
  const panel=node('div',null,v,'item');
  node('h2','虛擬報表流程測試',panel);
  node('p','取得三份虛擬 Excel 與一份虛擬下線趨勢，解析後顯示結果。',panel);
@@ -473,6 +480,8 @@ function mountSyncExample(v,quota){
  const feedback=node('p','',panel);
  feedback.setAttribute('role','status');
  const output=node('div',null,panel);
+ const saveCloud=node('button','儲存這次雲端試跑摘要',panel);
+ saveCloud.hidden=true;
  const sources=Object.keys(syncExampleFiles);
  const history=isOwner?cloudTestHistory(owner):null;
  const historyOutput=isOwner?node('div',null,panel):null;
@@ -513,6 +522,7 @@ function mountSyncExample(v,quota){
   if(clear){
    currentResults=[];
    output.replaceChildren();
+   saveCloud.hidden=true;
   }
   try{
    const message=await work();
@@ -559,13 +569,33 @@ function mountSyncExample(v,quota){
    const bytes=Uint8Array.from(atob(data),character=>character.charCodeAt(0));
    return parseSyncExample(source,new Blob([bytes]));
   }));
-  history.add(result,currentResults.filter(item=>item.stage==='成功').length);
+  const passed=currentResults.filter(item=>item.stage==='成功').length;
+  history.add(result,passed);
   renderHistory();
+  saveCloud.hidden=!(result.closed===true&&result.diagnostic==='cloud_fixtures_verified'&&passed===sources.length);
   const summary=drawResults();
   const elapsed=Number.isFinite(result.elapsedMs)?' 從請求建立到本次檢查結束約 '+(result.elapsedMs/1000).toFixed(1)+' 秒。':'';
   const closed=result.closed?'工作階段已確認關閉。':'工作階段關閉未確認。';
   return summary+' '+(messages[result.diagnostic]||'')+closed+elapsed;
  },'正在啟動雲端瀏覽器並取得虛擬報表…'));
+ saveCloud.onclick=()=>{
+  if(saveCloud.hidden||running)return;
+  return runExample(async()=>{
+   saveCloud.disabled=true;
+   try{
+    const receipt=await saveSyncFixtureSummary(currentResults);
+    if(panel.isConnected){
+     showReceipt?.(receipt);
+     saveCloud.hidden=true;
+    }
+    return receipt.inserted?'已儲存四份雲端試跑摘要。':'相同版本已有驗收紀錄，已載入原摘要。';
+   }catch{
+    return '儲存失敗，這次雲端試跑結果已保留。可直接再按儲存。';
+   }finally{
+    saveCloud.disabled=false;
+   }
+  },'正在儲存虛擬報表摘要…',false);
+ };
 }
 
 function mountCloudDemo(v){
