@@ -1,0 +1,24 @@
+{
+  "name": "可樂吉 AI 事業管家",
+  "short_name": "可樂吉",
+  "lang": "zh-Hant",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f4f6ee",
+  "theme_color": "#f4f6ee",
+  "icons": [
+    {
+      "src": "/icons/business-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/business-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

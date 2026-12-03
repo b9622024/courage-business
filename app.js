@@ -1,11 +1,11 @@
 'use strict';
 const URL_BASE='https://omruemtmpqtxdoxfflhi.supabase.co', KEY="sb_publishable_UnUTiZ-u0K0H8-zrQ5eyoQ_A4rSLYx1";
 const $=id=>document.getElementById(id);
-let token=null,owner=null,account=null,tab='sync',members=[],points=[],batches=[];
+let token=null,owner=null,account=null,tab='sync',selectedReport='preferred',members=[],points=[],batches=[];
 function node(tag,text,parent,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;if(parent)parent.append(n);return n}
 async function req(path,options={}){const headers={apikey:KEY,'Content-Type':'application/json',...options.headers};if(token)headers.Authorization='Bearer '+token;const res=await fetch(URL_BASE+path,{...options,headers,cache:'no-store'});if(!res.ok)throw Error('服務請求失敗（'+res.status+'）');return res.json()}
 async function rows(table,query){let out=[];for(let offset=0;offset<100000;offset+=500){const a=await req('/rest/v1/'+table+'?'+query+'&limit=500&offset='+offset);out.push(...a);if(a.length<500)return out}throw Error('資料量超過本版讀取限制')}
-function clear(){token=null;owner=null;account=null;tab='sync';$('other-features').open=false;$('account-menu').open=false;members=[];points=[];batches=[];$('view').replaceChildren();$('identity').textContent='';$('app').hidden=true;$('login').hidden=false}
+function clear(){token=null;owner=null;account=null;tab='sync';selectedReport='preferred';$('other-features').open=false;$('account-menu').open=false;members=[];points=[];batches=[];$('view').replaceChildren();$('identity').textContent='';$('app').hidden=true;$('login').hidden=false}
 $('form').addEventListener('submit',async e=>{e.preventDefault();const b=e.submitter;b.disabled=true;$('status').textContent='登入中…';try{const r=await req('/auth/v1/token?grant_type=password',{method:'POST',body:JSON.stringify({email:$('email').value,password:$('password').value})});token=r.access_token;owner=r.user.id;const a=await req('/rest/v1/accounts?select=enabled,role,daily_sync_limit,daily_ai_limit&user_id=eq.'+encodeURIComponent(owner));account=a[0];if(!account?.enabled)throw Error('帳號尚未開通');$('password').value='';$('identity').textContent=r.user.email+' / '+(account.role==='owner'?'管理員':'夥伴');await load();$('login').hidden=true;$('app').hidden=false;$('status').textContent='';render()}catch(err){clear();$('status').textContent=err.message}finally{$('password').value='';b.disabled=false}});
 $('logout').onclick=async()=>{try{await req('/auth/v1/logout',{method:'POST'}).catch(()=>{})}finally{clear();$('status').textContent='已登出'}};
 document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{
@@ -20,17 +20,28 @@ function render(){
  const v=$('view'),tools=$('sync-tools');
  v.replaceChildren();
  tools.replaceChildren();
- tools.hidden=tab!=='sync';
- $('sync-home').hidden=tab==='sync';
+ tools.hidden=tab!=='tools';
+ $('other-features').hidden=tab!=='tools';
  document.querySelectorAll('nav [data-tab]').forEach(button=>{
-  if(button.dataset.tab===tab)button.setAttribute('aria-current','page');
+  const current=['overview','members','ranking'].includes(tab)&&button.closest('.app-nav')?'tools':tab;
+  if(button.dataset.tab===current)button.setAttribute('aria-current','page');
   else button.removeAttribute('aria-current');
  });
  if(tab==='overview'){node('h2','經營總覽',v);if(members.some(m=>m.member_id.startsWith('DEMO-CB-')))node('p','目前為虛擬測試資料，非真實績效。',v);const grid=node('div',null,v,'cards');for(const [label,count] of [['會員總數',members.length],...Object.keys(names).slice(0,3).map(k=>[names[k],members.filter(m=>m.member_type===k).length])]){const c=node('div',label,grid,'card');node('strong',count,c)}node('p',batches.length?'已取得報表紀錄：'+batches.length:'尚未匯入資料，不顯示虛構績效。',v);node('p','活躍率與58折資格仍待歷史分母及認列規則驗證。',v)}
 if(tab==='members'){node('h2','會員查詢',v);const input=node('input',null,v);input.placeholder='搜尋姓名或會員編號';const list=node('div',null,v);function draw(){list.replaceChildren();let q=input.value.toLowerCase();const ms=members.filter(m=>(m.member_id+' '+(m.display_name||'')).toLowerCase().includes(q));if(!ms.length)node('p','沒有符合的會員',list);for(const m of ms.slice(0,200)){node('div',(m.display_name||m.member_id)+' · '+names[m.member_type]+' · 第'+m.generation+'代',list,'item')}if(ms.length>200)node('p','請縮小搜尋範圍（顯示前200筆）',list)}input.oninput=draw;draw()}
 if(tab==='ranking'){node('h2','各代個人購貨點數（試算）',v);const months=[...new Set(points.map(p=>p.month))].sort().reverse();if(!months.length){node('p','尚無逐月點數',v);return}const mo=node('select',null,v),gen=node('select',null,v),list=node('div',null,v);for(const m of months){const o=node('option',m,mo);o.value=m}for(let i=1;i<=6;i++){const o=node('option','第'+i+'代',gen);o.value=i}function draw(){list.replaceChildren();const groups=new Map();for(const p of points.filter(p=>p.month===mo.value&&p.generation===Number(gen.value)&&p.ppv!==null)){const a=groups.get(p.member_id)||[];a.push(p);groups.set(p.member_id,a)}const ranked=[...groups].filter(([id,a])=>a.length===1&&Number(a[0].ppv)>0).sort((a,b)=>Number(b[1][0].ppv)-Number(a[1][0].ppv)).slice(0,10);for(const [i,[id,a]] of ranked.entries()){const m=members.find(m=>m.member_id===id);node('div',(i+1)+'. '+(m?.display_name||id)+' · '+a[0].ppv+' VP',list,'item')}if(!ranked.length)node('p','無可排名資料',list);node('p','同月跨報表重複者暫排除；點數口徑仍待驗證。',list)}mo.onchange=gen.onchange=draw;draw()}
 if(tab==='sync'){
- const quota=mountBrowserProbeQuota(tools);
+ mountAppDashboard(v,source=>{
+  selectedReport=source;
+  tab='reports';
+  render();
+  v.focus();
+ });
+}
+if(tab==='reports')mountDashboardReports(v,selectedReport);
+if(tab==='tools'){
+ node('h1','工具',v,'app-page-title');
+  const quota=mountBrowserProbeQuota(tools);
  const showReceipt=mountSyncFixtureReceipt(v,quota,tools);
  const records=node('div',null,tools,'item');
  node('h3','正式報表更新紀錄',records);
