@@ -12,7 +12,7 @@ begin
  for src in select unnest(array['preferred','non_supervisor','supervisor']) loop
  insert into public.import_batches(owner_id,source,content_hash,status,captured_at,row_count) values(uid,src,repeat(case src when 'preferred' then 'e' when 'non_supervisor' then 'f' else 'd' end,64),'applied',now(),case when src='non_supervisor' then 1 else 2 end) on conflict(owner_id,source,content_hash) do update set captured_at=excluded.captured_at returning id into bid;
  for mid,g,v in select * from (values ('DEMO-CB-P1',1,120::numeric,'preferred'),('DEMO-CB-P2',2,0::numeric,'preferred'),('DEMO-CB-N1',1,350::numeric,'non_supervisor'),('DEMO-CB-S1',1,500::numeric,'supervisor'),('DEMO-CB-S2',2,0::numeric,'supervisor')) as t(id,gen,points,kind) where kind=src loop
- insert into public.members(owner_id,member_id,display_name,member_type,generation,source_captured_at) values(uid,mid,'虛擬測試 '+mid,src,g,now()) on conflict(owner_id,member_id) do nothing;
+ insert into public.members(owner_id,member_id,display_name,member_type,generation,source_captured_at) values(uid,mid,'虛擬測試 '||mid,src,g,now()) on conflict(owner_id,member_id) do nothing;
  insert into public.monthly_points(owner_id,member_id,month,source,pv,ppv,tv,generation,batch_id) values(uid,mid,date_trunc('month',now() at time zone 'Asia/Taipei')::date,src,v,case when src<>'preferred' then v end,case when src='supervisor' then v end,g,bid) on conflict(owner_id,member_id,month,source) do nothing;
  total:=total+1;
  end loop;
