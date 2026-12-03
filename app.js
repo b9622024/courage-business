@@ -14,7 +14,7 @@ const names={preferred:'優惠顧客',non_supervisor:'非督導',supervisor:'督
 function render(){const v=$('view');v.replaceChildren();if(tab==='overview'){node('h2','經營總覽',v);if(members.some(m=>m.member_id.startsWith('DEMO-CB-')))node('p','目前為虛擬測試資料，非真實績效。',v);const grid=node('div',null,v,'cards');for(const [label,count] of [['會員總數',members.length],...Object.keys(names).slice(0,3).map(k=>[names[k],members.filter(m=>m.member_type===k).length])]){const c=node('div',label,grid,'card');node('strong',count,c)}node('p',batches.length?'已取得報表紀錄：'+batches.length:'尚未匯入資料，不顯示虛構績效。',v);node('p','活躍率與58折資格仍待歷史分母及認列規則驗證。',v)}
 if(tab==='members'){node('h2','會員查詢',v);const input=node('input',null,v);input.placeholder='搜尋姓名或會員編號';const list=node('div',null,v);function draw(){list.replaceChildren();let q=input.value.toLowerCase();const ms=members.filter(m=>(m.member_id+' '+(m.display_name||'')).toLowerCase().includes(q));if(!ms.length)node('p','沒有符合的會員',list);for(const m of ms.slice(0,200)){node('div',(m.display_name||m.member_id)+' · '+names[m.member_type]+' · 第'+m.generation+'代',list,'item')}if(ms.length>200)node('p','請縮小搜尋範圍（顯示前200筆）',list)}input.oninput=draw;draw()}
 if(tab==='ranking'){node('h2','各代個人購貨點數（試算）',v);const months=[...new Set(points.map(p=>p.month))].sort().reverse();if(!months.length){node('p','尚無逐月點數',v);return}const mo=node('select',null,v),gen=node('select',null,v),list=node('div',null,v);for(const m of months){const o=node('option',m,mo);o.value=m}for(let i=1;i<=6;i++){const o=node('option','第'+i+'代',gen);o.value=i}function draw(){list.replaceChildren();const groups=new Map();for(const p of points.filter(p=>p.month===mo.value&&p.generation===Number(gen.value)&&p.ppv!==null)){const a=groups.get(p.member_id)||[];a.push(p);groups.set(p.member_id,a)}const ranked=[...groups].filter(([id,a])=>a.length===1&&Number(a[0].ppv)>0).sort((a,b)=>Number(b[1][0].ppv)-Number(a[1][0].ppv)).slice(0,10);for(const [i,[id,a]] of ranked.entries()){const m=members.find(m=>m.member_id===id);node('div',(i+1)+'. '+(m?.display_name||id)+' · '+a[0].ppv+' VP',list,'item')}if(!ranked.length)node('p','無可排名資料',list);node('p','同月跨報表重複者暫排除；點數口徑仍待驗證。',list)}mo.onchange=gen.onchange=draw;draw()}
-if(tab==='sync'){node('h2','資料同步中心',v);for(const [key,label] of Object.entries(names)){const b=batches.find(b=>b.source===key&&b.status==='applied');node('div',label+'：'+(b?new Date(b.captured_at).toLocaleString('zh-TW'):'尚未同步'),v,'item')}mountSyncJobs(v);mountReportPreview(v);mountCloudDemo(v);node('p','正式匯入與雲端同步尚未啟用。',v);node('p','每日同步額度 '+account.daily_sync_limit+' 次 / AI 額度 '+account.daily_ai_limit+' 次（尚未啟用扣額）',v)}}
+if(tab==='sync'){node('h2','資料同步中心',v);for(const [key,label] of Object.entries(names)){const b=batches.find(b=>b.source===key&&b.status==='applied');node('div',label+'：'+(b?new Date(b.captured_at).toLocaleString('zh-TW'):'尚未同步'),v,'item')}mountSyncJobs(v);mountReportPreview(v);mountOrgTrendPreview(v);mountCloudDemo(v);node('p','正式匯入與雲端同步尚未啟用。',v);node('p','每日同步額度 '+account.daily_sync_limit+' 次 / AI 額度 '+account.daily_ai_limit+' 次（尚未啟用扣額）',v)}}
 
 'use strict';
 // Local-only XLSX preview. No uploads, no external libraries.
@@ -54,6 +54,112 @@ function mountReportPreview(v){
  for(const r of reports){node('h3',names[r.type]+' · '+r.result.length+' 筆',output);node('p','月份：'+r.months[0]+' 至 '+r.months.at(-1)+'；各代人數：'+r.genCounts.join(' / ')+'；空白或非數值點數格：'+r.missing,output);node('p','點數欄位：'+(r.type==='preferred'?'個人點數 PV（不直接當 PPV）':r.type==='supervisor'?'TV / PV / GV / PPV':'PV / PPV / QPV / QDV'),output)}
  if(duplicate)node('p','警告：跨報表有重複會員，正式匯入前須確認身分。',output);node('p','合計不重複會員：'+ids.size+'。此為預覽，不會修改資料庫。',output);
  }catch(e){if(id!==run||!box.isConnected)return;output.replaceChildren();node('p','解析失敗：'+e.message,output)}}
+}
+
+
+const trendFields = new Map([
+ ['月份','month'], ['PV','pv'], ['GV','gv'], ['TV','tv'], ['RO','ro'],
+]);
+const trendLabels = {pv:'個人點數 PV',gv:'團體點數 GV',tv:'總購貨點數 TV',ro:'RO'};
+const trendExample = [
+ '月份\tPV\tGV\tTV\tRO',
+ '2026-09\t120\t300\t420\t15',
+ '2026-10\t135\t320\t455\t',
+ '2026-11\t150\t350\t500\t20',
+].join('\n');
+
+function parseOrgTrend(text){
+ const lines = text.replace(/\r\n?/g,'\n').replace(/^\uFEFF/,'').split('\n').filter(line=>line.trim());
+ if(lines.length<2)throw Error('請貼上表頭與至少一個月的數字。');
+ if(lines.length>25)throw Error('一次最多預覽 24 個月。');
+ const fields=lines[0].split('\t').map(label=>trendFields.get(label.trim().toUpperCase()));
+ const metrics=fields.filter(field=>field&&field!=='month');
+ if(!fields.includes('month')||!metrics.length||fields.includes(undefined)||new Set(fields).size!==fields.length){
+  throw Error('請使用「月份」及至少一個 PV、GV、TV、RO 欄位，每個欄位只放一次。');
+ }
+ const seen=new Set();
+ const rows=lines.slice(1).map((line,index)=>{
+  const row=index+2;
+  const cells=line.split('\t').map(value=>value.trim());
+  if(cells.length!==fields.length)throw Error('第 '+row+' 列欄數和表頭不同，請保留空白儲存格。');
+  const [year,month]=cells[fields.indexOf('month')].match(/^(\d{4})[-/](\d{1,2})$/)?.slice(1)??[];
+  if(!year||Number(month)<1||Number(month)>12)throw Error('第 '+row+' 列月份請使用 YYYY-MM。');
+  const period=year+'-'+month.padStart(2,'0');
+  if(seen.has(period))throw Error('月份 '+period+' 重複，請每個月只保留一列。');
+  seen.add(period);
+  const values=Object.fromEntries(metrics.map(metric=>{
+   const raw=cells[fields.indexOf(metric)];
+   if(!raw)return [metric,null];
+   const value=Number(raw.replace(/,/g,''));
+   if(!/^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(raw)||!Number.isFinite(value)){
+    throw Error('第 '+row+' 列 '+metric.toUpperCase()+' 請填數字或留白。');
+   }
+   return [metric,value];
+  }));
+  if(metrics.every(metric=>values[metric]===null))throw Error('第 '+row+' 列至少要有一個數值。');
+  return {period,values};
+ });
+ rows.sort((a,b)=>b.period.localeCompare(a.period));
+ return {metrics,rows};
+}
+
+function mountOrgTrendPreview(v){
+ const box=node('div',null,v,'item');
+ node('h2','我的組織成長',box);
+ node('p','把月份和組織彙總數字貼到下方。資料只在這一頁預覽。',box);
+ const label=node('label','下線趨勢月度數字',box);
+ label.htmlFor='org-trend-input';
+ const input=node('textarea',null,box,'trend-input');
+ input.id=label.htmlFor;
+ input.rows=5;
+ input.maxLength=12000;
+ input.spellcheck=false;
+ input.placeholder='月份    PV    GV    TV    RO';
+ input.setAttribute('aria-describedby','org-trend-help');
+ const help=node('p','從試算表複製含表頭的儲存格，或先載入虛擬範例查看格式。',box);
+ help.id='org-trend-help';
+ const bar=node('div',null,box,'bar');
+ const preview=node('button','預覽趨勢',bar);
+ const sample=node('button','載入虛擬範例',bar);
+ const clear=node('button','清除',bar);
+ const status=node('p',null,box);
+ status.setAttribute('role','status');
+ const output=node('div',null,box);
+ const number=new Intl.NumberFormat('zh-TW',{maximumFractionDigits:4});
+ let showingExample=false;
+ function renderTrend(){
+  output.replaceChildren();
+  try{
+   const {metrics,rows}=parseOrgTrend(input.value);
+   status.textContent=(showingExample?'虛擬範例，共 ':'共 ')+rows.length+' 個月。空白表示缺值。';
+   for(const {period,values} of rows){
+    node('h3',period,output);
+    const grid=node('div',null,output,'cards');
+    for(const metric of metrics){
+     const card=node('div',trendLabels[metric],grid,'card');
+     node('strong',values[metric]===null?'缺值':number.format(values[metric]),card);
+    }
+   }
+  }catch(error){
+   status.textContent=error.message;
+  }
+ }
+ input.oninput=()=>{
+  showingExample=false;
+  output.replaceChildren();
+  status.textContent='';
+ };
+ preview.onclick=renderTrend;
+ sample.onclick=()=>{
+  input.value=trendExample;
+  showingExample=true;
+  renderTrend();
+ };
+ clear.onclick=()=>{
+  input.value='';
+  input.oninput();
+  input.focus();
+ };
 }
 
 function mountCloudDemo(v){
