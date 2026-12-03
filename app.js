@@ -14,4 +14,44 @@ const names={preferred:'優惠顧客',non_supervisor:'非督導',supervisor:'督
 function render(){const v=$('view');v.replaceChildren();if(tab==='overview'){node('h2','經營總覽',v);const grid=node('div',null,v,'cards');for(const [label,count] of [['會員總數',members.length],...Object.keys(names).slice(0,3).map(k=>[names[k],members.filter(m=>m.member_type===k).length])]){const c=node('div',label,grid,'card');node('strong',count,c)}node('p',batches.length?'已取得報表紀錄：'+batches.length:'尚未匯入資料，不顯示虛構績效。',v);node('p','活躍率與58折資格仍待歷史分母及認列規則驗證。',v)}
 if(tab==='members'){node('h2','會員查詢',v);const input=node('input',null,v);input.placeholder='搜尋姓名或會員編號';const list=node('div',null,v);function draw(){list.replaceChildren();let q=input.value.toLowerCase();const ms=members.filter(m=>(m.member_id+' '+(m.display_name||'')).toLowerCase().includes(q));if(!ms.length)node('p','沒有符合的會員',list);for(const m of ms.slice(0,200)){node('div',(m.display_name||m.member_id)+' · '+names[m.member_type]+' · 第'+m.generation+'代',list,'item')}if(ms.length>200)node('p','請縮小搜尋範圍（顯示前200筆）',list)}input.oninput=draw;draw()}
 if(tab==='ranking'){node('h2','各代個人購貨點數（試算）',v);const months=[...new Set(points.map(p=>p.month))].sort().reverse();if(!months.length){node('p','尚無逐月點數',v);return}const mo=node('select',null,v),gen=node('select',null,v),list=node('div',null,v);for(const m of months){const o=node('option',m,mo);o.value=m}for(let i=1;i<=6;i++){const o=node('option','第'+i+'代',gen);o.value=i}function draw(){list.replaceChildren();const groups=new Map();for(const p of points.filter(p=>p.month===mo.value&&p.generation===Number(gen.value)&&p.ppv!==null)){const a=groups.get(p.member_id)||[];a.push(p);groups.set(p.member_id,a)}const ranked=[...groups].filter(([id,a])=>a.length===1&&Number(a[0].ppv)>0).sort((a,b)=>Number(b[1][0].ppv)-Number(a[1][0].ppv)).slice(0,10);for(const [i,[id,a]] of ranked.entries()){const m=members.find(m=>m.member_id===id);node('div',(i+1)+'. '+(m?.display_name||id)+' · '+a[0].ppv+' VP',list,'item')}if(!ranked.length)node('p','無可排名資料',list);node('p','同月跨報表重複者暫排除；點數口徑仍待驗證。',list)}mo.onchange=gen.onchange=draw;draw()}
-if(tab==='sync'){node('h2','資料同步中心',v);for(const [key,label] of Object.entries(names)){const b=batches.find(b=>b.source===key&&b.status==='applied');node('div',label+'：'+(b?new Date(b.captured_at).toLocaleString('zh-TW'):'尚未同步'),v,'item')}node('p','匯入與雲端同步尚未啟用。請勿上傳真實個資。',v);node('p','每日同步額度 '+account.daily_sync_limit+' 次 / AI 額度 '+account.daily_ai_limit+' 次（尚未啟用扣額）',v)}}
+if(tab==='sync'){node('h2','資料同步中心',v);for(const [key,label] of Object.entries(names)){const b=batches.find(b=>b.source===key&&b.status==='applied');node('div',label+'：'+(b?new Date(b.captured_at).toLocaleString('zh-TW'):'尚未同步'),v,'item')}mountReportPreview(v);node('p','正式匯入與雲端同步尚未啟用。',v);node('p','每日同步額度 '+account.daily_sync_limit+' 次 / AI 額度 '+account.daily_ai_limit+' 次（尚未啟用扣額）',v)}}
+
+'use strict';
+// Local-only XLSX preview. No uploads, no external libraries.
+async function previewWorkbook(file){
+ if(!/\.xlsx$/i.test(file.name)||file.size>10*1024*1024)throw Error('請選擇 10 MB 以下的 XLSX 報表');
+ const buf=await file.arrayBuffer(), b=new Uint8Array(buf), d=new DataView(buf), dec=new TextDecoder();
+ const u16=i=>d.getUint16(i,true),u32=i=>d.getUint32(i,true);
+ let end=b.length-22;for(;end>=Math.max(0,b.length-65557);end--)if(u32(end)===0x06054b50&&end+22+u16(end+20)===b.length)break;
+ if(end<Math.max(0,b.length-65557))throw Error('不是有效的 XLSX');
+ const entries=new Map();let at=u32(end+16),count=u16(end+10);
+ if(count>2000||u16(end+4)||u16(end+6))throw Error('不支援此壓縮格式');
+ for(let i=0;i<count;i++){if(u32(at)!==0x02014b50)throw Error('壓縮檔格式錯誤');const n=u16(at+28),x=u16(at+30),c=u16(at+32);let name=dec.decode(b.slice(at+46,at+46+n));entries.set(name,{method:u16(at+10),flags:u16(at+8),size:u32(at+24),compressed:u32(at+20),offset:u32(at+42)});at+=46+n+x+c}
+ async function xml(name,optional=false){const e=entries.get(name);if(!e){if(optional)return null;throw Error('缺少必要工作表')};if(e.size>20*1024*1024||e.flags&1)throw Error('不支援加密或過大的工作表');const o=e.offset;if(u32(o)!==0x04034b50)throw Error('壓縮檔格式錯誤');const s=o+30+u16(o+26)+u16(o+28);if(s+e.compressed>b.length)throw Error('檔案不完整');let bytes=b.slice(s,s+e.compressed);
+ if(e.method===8){if(!globalThis.DecompressionStream)throw Error('請更新瀏覽器');const reader=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();const chunks=[];let len=0;while(true){const r=await reader.read();if(r.done)break;len+=r.value.length;if(len>e.size||len>20*1024*1024){await reader.cancel();throw Error('解壓縮大小異常')}chunks.push(r.value)}bytes=new Uint8Array(len);let pos=0;for(const chunk of chunks){bytes.set(chunk,pos);pos+=chunk.length}}else if(e.method!==0)throw Error('不支援壓縮方式');
+ if(bytes.length!==e.size)throw Error('檔案不完整');const text=dec.decode(bytes);if(/<!DOCTYPE|<!ENTITY/i.test(text))throw Error('不支援此 XML');const doc=new DOMParser().parseFromString(text,'application/xml');if(doc.getElementsByTagName('parsererror').length)throw Error('XML 解析失敗');return doc}
+ const tags=(n,k)=>Array.from(n.getElementsByTagNameNS('*',k)), str=n=>tags(n,'t').map(t=>t.textContent).join('');
+ const shared=await xml('xl/sharedStrings.xml',true), strings=shared?tags(shared,'si').map(str):[];
+ const sheet=await xml('xl/worksheets/sheet1.xml');
+ const rows=tags(sheet,'row').map(r=>Object.fromEntries(tags(r,'c').map(c=>{const v=tags(c,'v')[0]?.textContent||'',type=c.getAttribute('t');return [(c.getAttribute('r')||'').replace(/\d/g,''),(type==='s'?strings[Number(v)]||'':type==='inlineStr'?str(c):v).trim()]})));
+ const hi=rows.findIndex(r=>Object.values(r).includes('直銷商編號')&&Object.values(r).includes('姓名'));if(hi<0)throw Error('找不到 BizWorks 報表表頭');
+ const h=rows[hi], hs=Object.values(h), type=hs.some(v=>v.includes('總購貨點數總和'))?'supervisor':hs.some(v=>v.includes('QPV'))?'non_supervisor':hs.some(v=>v.includes('轉介紹點數'))?'preferred':null;
+ if(!type)throw Error('無法辨識報表類型');
+ const col=k=>Object.keys(h).find(c=>h[c]===k), get=(r,k)=>r[col(k)]||'';
+ const columns=Object.entries(h).map(([c,v])=>{const m=v.match(/^(\d{1,2})\/(\d{4})\s+(.+)/);if(!m||Number(m[1])<1||Number(m[1])>12)return null;const kind=m[3];const metric=kind.startsWith('個人購貨點數')?'ppv':kind.startsWith('總購貨點數')?'tv':kind.startsWith('個人點數')?'pv':kind.startsWith('團體點數')?'gv':kind==='QPV'?'qpv':kind==='QDV'?'qdv':null;return metric?{c,month:m[2]+'-'+m[1].padStart(2,'0'),metric}:null}).filter(Boolean);
+ const months=[...new Set(columns.map(c=>c.month))].sort();if(!months.length)throw Error('找不到逐月點數');
+ const result=[], seen=new Set(), genCounts=Array(6).fill(0);let missing=0;
+ for(const r of rows.slice(hi+1)){const gen=get(r,'組織代數')||get(r,'代數'), id=get(r,'直銷商編號');if(!/^[1-6]$/.test(gen)||!id)continue;if(seen.has(id))throw Error('同一報表內有重複會員編號');seen.add(id);genCounts[Number(gen)-1]++;
+ const data={};for(const {c,month,metric} of columns){const raw=(r[c]||'').replace(/,/g,'');const value=raw!==''&&/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw)?Number(raw):null;if(value===null)missing++;(data[month]??={})[metric]=value}
+ result.push({id,gen:Number(gen),name:get(r,'姓名(當地語言)')||get(r,'姓名（當地語言）')||get(r,'姓名'),rank:get(r,'位階'),data})}
+ return {type,months,result,genCounts,missing}
+}
+function mountReportPreview(v){
+ const box=node('div',null,v,'item');node('h2','Excel 本機解析預覽',box);node('p','檔案僅在瀏覽器處理，不傳送至雲端。請使用去識別化測試報表。',box);
+ const input=node('input',null,box);input.type='file';input.accept='.xlsx';input.multiple=true;
+ const output=node('div',null,box);let run=0;
+ input.onchange=async()=>{const id=++run;output.replaceChildren();const files=Array.from(input.files);input.value='';if(files.length>3){node('p','最多選擇三份報表',output);return}node('p','解析中…',output);try{const reports=await Promise.all(files.map(previewWorkbook));if(id!==run||!box.isConnected)return;output.replaceChildren();const types=new Set(),ids=new Set();let duplicate=false;for(const r of reports){if(types.has(r.type))throw Error('同類報表請只選一份');types.add(r.type);for(const m of r.result){if(ids.has(m.id))duplicate=true;ids.add(m.id)}}
+ for(const r of reports){node('h3',names[r.type]+' · '+r.result.length+' 筆',output);node('p','月份：'+r.months[0]+' 至 '+r.months.at(-1)+'；各代人數：'+r.genCounts.join(' / ')+'；空白或非數值點數格：'+r.missing,output);node('p','點數欄位：'+(r.type==='preferred'?'個人點數 PV（不直接當 PPV）':r.type==='supervisor'?'TV / PV / GV / PPV':'PV / PPV / QPV / QDV'),output)}
+ if(duplicate)node('p','警告：跨報表有重複會員，正式匯入前須確認身分。',output);node('p','合計不重複會員：'+ids.size+'。此為預覽，不會修改資料庫。',output);
+ }catch(e){if(id!==run||!box.isConnected)return;output.replaceChildren();node('p','解析失敗：'+e.message,output)}}
+}
