@@ -14,7 +14,7 @@ const names={preferred:'優惠顧客',non_supervisor:'非督導',supervisor:'督
 function render(){const v=$('view');v.replaceChildren();if(tab==='overview'){node('h2','經營總覽',v);if(members.some(m=>m.member_id.startsWith('DEMO-CB-')))node('p','目前為虛擬測試資料，非真實績效。',v);const grid=node('div',null,v,'cards');for(const [label,count] of [['會員總數',members.length],...Object.keys(names).slice(0,3).map(k=>[names[k],members.filter(m=>m.member_type===k).length])]){const c=node('div',label,grid,'card');node('strong',count,c)}node('p',batches.length?'已取得報表紀錄：'+batches.length:'尚未匯入資料，不顯示虛構績效。',v);node('p','活躍率與58折資格仍待歷史分母及認列規則驗證。',v)}
 if(tab==='members'){node('h2','會員查詢',v);const input=node('input',null,v);input.placeholder='搜尋姓名或會員編號';const list=node('div',null,v);function draw(){list.replaceChildren();let q=input.value.toLowerCase();const ms=members.filter(m=>(m.member_id+' '+(m.display_name||'')).toLowerCase().includes(q));if(!ms.length)node('p','沒有符合的會員',list);for(const m of ms.slice(0,200)){node('div',(m.display_name||m.member_id)+' · '+names[m.member_type]+' · 第'+m.generation+'代',list,'item')}if(ms.length>200)node('p','請縮小搜尋範圍（顯示前200筆）',list)}input.oninput=draw;draw()}
 if(tab==='ranking'){node('h2','各代個人購貨點數（試算）',v);const months=[...new Set(points.map(p=>p.month))].sort().reverse();if(!months.length){node('p','尚無逐月點數',v);return}const mo=node('select',null,v),gen=node('select',null,v),list=node('div',null,v);for(const m of months){const o=node('option',m,mo);o.value=m}for(let i=1;i<=6;i++){const o=node('option','第'+i+'代',gen);o.value=i}function draw(){list.replaceChildren();const groups=new Map();for(const p of points.filter(p=>p.month===mo.value&&p.generation===Number(gen.value)&&p.ppv!==null)){const a=groups.get(p.member_id)||[];a.push(p);groups.set(p.member_id,a)}const ranked=[...groups].filter(([id,a])=>a.length===1&&Number(a[0].ppv)>0).sort((a,b)=>Number(b[1][0].ppv)-Number(a[1][0].ppv)).slice(0,10);for(const [i,[id,a]] of ranked.entries()){const m=members.find(m=>m.member_id===id);node('div',(i+1)+'. '+(m?.display_name||id)+' · '+a[0].ppv+' VP',list,'item')}if(!ranked.length)node('p','無可排名資料',list);node('p','同月跨報表重複者暫排除；點數口徑仍待驗證。',list)}mo.onchange=gen.onchange=draw;draw()}
-if(tab==='sync'){node('h2','資料同步中心',v);for(const [key,label] of Object.entries(names)){const b=batches.find(b=>b.source===key&&b.status==='applied');node('div',label+'：'+(b?new Date(b.captured_at).toLocaleString('zh-TW'):'尚未同步'),v,'item')}mountSyncJobs(v);mountSyncExample(v);mountReportPreview(v);mountOrgTrendPreview(v);mountCloudDemo(v);node('p','正式匯入與雲端同步尚未啟用。',v);node('p','每日同步額度 '+account.daily_sync_limit+' 次 / AI 額度 '+account.daily_ai_limit+' 次（尚未啟用扣額）',v)}}
+if(tab==='sync'){node('h2','資料同步中心',v);for(const [key,label] of Object.entries(names)){const b=batches.find(b=>b.source===key&&b.status==='applied');node('div',label+'：'+(b?new Date(b.captured_at).toLocaleString('zh-TW'):'尚未同步'),v,'item')}const quota=mountBrowserProbeQuota(v);mountSyncJobs(v,quota);mountSyncExample(v,quota);mountReportPreview(v);mountOrgTrendPreview(v);mountCloudDemo(v);node('p','正式匯入與雲端同步尚未啟用。',v);node('p','每日同步額度 '+account.daily_sync_limit+' 次 / AI 額度 '+account.daily_ai_limit+' 次（尚未啟用扣額）',v)}}
 
 'use strict';
 // Local-only XLSX preview. No uploads, no external libraries.
@@ -273,24 +273,113 @@ async function readSyncExample(source,signal){
  return {source,stage:'取得失敗'};
 }
 
-function showSyncExampleResults(output,results){
- for(const {source,stage,count,first,last} of results){
+
+function mountBrowserProbeQuota(v){
+ if(account?.role!=='owner')return null;
+ const panel=node('div',null,v,'item');
+ node('h3','雲端測試額度',panel);
+ const status=node('p','正在查詢額度…',panel);
+ status.setAttribute('role','status');
+ const refreshButton=node('button','更新額度',panel);
+ const buttons=[];
+ let available=null, running=false, request=0;
+ const formatted=new Intl.DateTimeFormat('zh-TW',{
+  timeZone:'Asia/Taipei',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23',
+ });
+ function updateButtons(){
+  for(const button of buttons)button.disabled=running||available===false;
+ }
+ async function refresh(){
+  const current=++request;
+  refreshButton.disabled=true;
+  try{
+   const result=await req('/rest/v1/rpc/browser_probe_quota',{method:'POST',body:'{}'});
+   if(current!==request||!panel.isConnected)return;
+   const reset=new Date(result.resetsAt);
+   if(typeof result.available!=='boolean'||Number.isNaN(reset.valueOf()))throw Error('invalid quota');
+   available=result.available;
+   status.textContent=(available?'今日可再測 1 次。':'今日已用完。')+' 台北時間 '+formatted.format(reset)+' 重設。';
+  }catch{
+   if(current!==request||!panel.isConnected)return;
+   available=null;
+   status.textContent='暫時無法查詢額度，啟動時仍會由伺服器核對。';
+  }finally{
+   if(current===request){
+    updateButtons();
+    refreshButton.disabled=false;
+   }
+  }
+ }
+ refreshButton.onclick=refresh;
+ refresh();
+ return {
+  bind(button,action){
+   buttons.push(button);
+   updateButtons();
+   button.onclick=async()=>{
+    if(running||available===false)return;
+    running=true;
+    updateButtons();
+    try{
+     await action();
+    }finally{
+     if(panel.isConnected)await refresh();
+     running=false;
+     updateButtons();
+    }
+   };
+  },
+ };
+}
+
+function cloudTestHistory(ownerId){
+ const key='courage-cloud-test-summary:'+ownerId;
+ let latest=[];
+ try{
+  const saved=JSON.parse(localStorage.getItem(key)??'[]');
+  if(Array.isArray(saved))latest=saved.filter(entry=>
+   entry&&Number.isFinite(entry.at)&&entry.at>0&&entry.at<=Date.now()&&
+   Number.isFinite(entry.elapsedMs)&&entry.elapsedMs>=0&&entry.elapsedMs<=60000&&
+   Number.isInteger(entry.successCount)&&entry.successCount>=0&&entry.successCount<=4&&
+   typeof entry.closed==='boolean'
+  ).slice(0,5);
+ }catch{
+  // Storage may be unavailable in private browsing.
+ }
+ return {
+  get entries(){return latest;},
+  add(result,successCount){
+   if(!Number.isFinite(result.elapsedMs)||result.elapsedMs<0||result.elapsedMs>60000)return;
+   latest=[{at:Date.now(),elapsedMs:result.elapsedMs,successCount,closed:result.closed===true},...latest].slice(0,5);
+   try{localStorage.setItem(key,JSON.stringify(latest))}catch{}
+  },
+ };
+}
+
+function showSyncExampleResults(output,results,onRetry){
+ output.replaceChildren();
+ for(const {source,stage,count,first,last,localCheck} of results){
   const line=node('div',null,output,'item');
   node('strong',names[source]+'：'+stage,line);
   if(stage==='成功'){
    const unit=source==='trend'?' 個月':' 筆虛擬會員';
    node('div',count+unit+' · '+(first===last?first:first+' 至 '+last),line);
   }
+  if(localCheck)node('p','本機補驗：'+localCheck.stage,line);
+  if(stage!=='成功'&&localCheck?.stage!=='成功'){
+   const button=node('button','本機補驗'+names[source],line);
+   button.onclick=()=>onRetry(source);
+  }
  }
  return results.filter(result=>result.stage==='成功').length+' / '+results.length+' 份已取得並解析。';
 }
 
-function mountSyncExample(v){
+function mountSyncExample(v,quota){
  const panel=node('div',null,v,'item');
  node('h2','虛擬報表流程測試',panel);
  node('p','取得三份虛擬 Excel 與一份虛擬下線趨勢，解析後顯示結果。',panel);
  const local=node('button','試跑四份虛擬報表',panel);
- const isOwner=account?.role==='owner';
+ const isOwner=Boolean(quota);
  const cloud=node('button','用雲端瀏覽器試跑',panel);
  cloud.hidden=!isOwner;
  if(isOwner)node('p','雲端試跑只開一個空白 Chromium，並與空白連線測試共用每日一次額度。',panel);
@@ -298,25 +387,64 @@ function mountSyncExample(v){
  feedback.setAttribute('role','status');
  const output=node('div',null,panel);
  const sources=Object.keys(syncExampleFiles);
- async function runExample(work,waiting){
-  local.disabled=cloud.disabled=true;
+ const history=isOwner?cloudTestHistory(owner):null;
+ const historyOutput=isOwner?node('div',null,panel):null;
+ let currentResults=[];
+ let isCloudResult=false;
+ let running=false;
+ function renderHistory(){
+  if(!historyOutput)return;
+  historyOutput.replaceChildren();
+  if(!history.entries.length)return;
+  const section=node('details',null,historyOutput);
+  node('summary','本裝置最近的雲端試跑',section);
+  const dateFormat=new Intl.DateTimeFormat('zh-TW',{
+   timeZone:'Asia/Taipei',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23',
+  });
+  for(const entry of history.entries){
+   node('p',dateFormat.format(entry.at)+' · '+entry.successCount+' / 4 份 · '+(entry.elapsedMs/1000).toFixed(1)+' 秒 · '+(entry.closed?'已關閉':'關閉未確認'),section);
+  }
+ }
+ renderHistory();
+ function drawResults(){
+  return showSyncExampleResults(output,currentResults,async source=>{
+   await runExample(async()=>{
+    const result=await readSyncExample(source,AbortSignal.timeout(10000));
+    const index=currentResults.findIndex(item=>item.source===source);
+    if(isCloudResult)currentResults[index].localCheck=result;
+    else currentResults[index]=result;
+    const summary=drawResults();
+    return isCloudResult?'雲端結果保留。'+names[source]+'本機補驗：'+result.stage+'。':summary;
+   },'正在本機補驗…',false);
+  });
+ }
+ async function runExample(work,waiting,clear=true){
+  if(running)return;
+  running=true;
+  local.disabled=true;
   feedback.textContent=waiting;
-  output.replaceChildren();
+  if(clear){
+   currentResults=[];
+   output.replaceChildren();
+  }
   try{
    const message=await work();
    if(panel.isConnected)feedback.textContent=message;
   }catch{
    if(panel.isConnected)feedback.textContent='這次試跑未完成。';
   }finally{
-   local.disabled=cloud.disabled=false;
+   local.disabled=false;
+   running=false;
   }
  }
  local.onclick=()=>runExample(async()=>{
+  isCloudResult=false;
   const signal=AbortSignal.timeout(10000);
-  const results=await Promise.all(sources.map(source=>readSyncExample(source,signal)));
-  return showSyncExampleResults(output,results);
+  currentResults=await Promise.all(sources.map(source=>readSyncExample(source,signal)));
+  return drawResults();
  },'正在取得並解析虛擬報表…');
- cloud.onclick=()=>runExample(async()=>{
+ if(isOwner)quota.bind(cloud,()=>runExample(async()=>{
+  isCloudResult=true;
   const response=await fetch('/api/browser-probe',{
    method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
    cache:'no-store',body:JSON.stringify({mode:'cloud_fixtures'}),
@@ -338,17 +466,19 @@ function mountSyncExample(v){
    session_close_unverified:'尚未確認工作階段關閉。',
   };
   if(!result.created)return messages[result.code]||messages[result.diagnostic]||'暫時無法開始雲端試跑。';
-  const results=await Promise.all(sources.map(async source=>{
+  currentResults=await Promise.all(sources.map(async source=>{
    const data=result.fixtures?.[source];
    if(typeof data!=='string')return {source,stage:'取得未確認'};
    const bytes=Uint8Array.from(atob(data),character=>character.charCodeAt(0));
    return parseSyncExample(source,new Blob([bytes]));
   }));
-  const summary=showSyncExampleResults(output,results);
+  history.add(result,currentResults.filter(item=>item.stage==='成功').length);
+  renderHistory();
+  const summary=drawResults();
   const elapsed=Number.isFinite(result.elapsedMs)?' 從請求建立到本次檢查結束約 '+(result.elapsedMs/1000).toFixed(1)+' 秒。':'';
   const closed=result.closed?'工作階段已確認關閉。':'工作階段關閉未確認。';
   return summary+' '+(messages[result.diagnostic]||'')+closed+elapsed;
- },'正在啟動雲端瀏覽器並取得虛擬報表…');
+ },'正在啟動雲端瀏覽器並取得虛擬報表…'));
 }
 
 function mountCloudDemo(v){
@@ -360,7 +490,7 @@ function mountCloudDemo(v){
  add.onclick=()=>run(false);remove.onclick=()=>run(true);
 }
 
-function mountSyncJobs(v){
+function mountSyncJobs(v,quota){
  const panel=node('div',null,v,'item');
  node('h2','雲端同步任務中心',panel);
  node('p','用虛擬任務測試四份報表的結果和重試。這裡只更新模擬紀錄。',panel);
@@ -451,8 +581,7 @@ function mountSyncJobs(v){
   const probe=node('button','測試雲端瀏覽器',v);
   const report=node('p','',v);
   report.setAttribute('role','status');
-  probe.onclick=async()=>{
-   probe.disabled=true;
+  quota.bind(probe,async()=>{
    report.textContent='正在驗證空白瀏覽器連線與關閉狀態…';
    try{
     const response=await fetch('/api/browser-probe',{
@@ -481,10 +610,8 @@ function mountSyncJobs(v){
     }
    }catch{
     report.textContent='目前無法取得測試結果。';
-   }finally{
-    probe.disabled=false;
    }
-  };
+  });
  }
  refresh.onclick=refreshJobs;refreshJobs();
 }
