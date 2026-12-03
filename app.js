@@ -44,7 +44,7 @@ async function previewWorkbook(file){
  for(const r of rows.slice(hi+1)){const gen=get(r,'組織代數')||get(r,'代數'), id=get(r,'直銷商編號');if(!/^[1-6]$/.test(gen)||!id)continue;if(seen.has(id))throw Error('同一報表內有重複會員編號');seen.add(id);genCounts[Number(gen)-1]++;
  const data={};for(const {c,month,metric} of columns){const raw=r[c]||'';const numeric=Number(raw.replace(/,/g,''));const valid=/^[+-]?(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d*)?|\.\d+)$/.test(raw)&&Number.isFinite(numeric);const value=valid?numeric:null;if(!raw)missing++;else if(!valid)invalid++;(data[month]??={})[metric]=value}
  result.push({id,gen:Number(gen),name:get(r,'姓名(當地語言)')||get(r,'姓名（當地語言）')||get(r,'姓名'),rank:get(r,'位階'),data})}
- return {type,months,result,genCounts,missing,invalid}
+ return {type,months,columns,result,genCounts,missing,invalid}
 }
 function summarizeReportPreviews(reports){
  const byType=new Map();
@@ -73,10 +73,100 @@ function summarizeReportPreviews(reports){
  };
 }
 
+
+const localPointLabels={ppv:'個人購貨點數 PPV',pv:'個人點數 PV',tv:'總購貨點數 TV',gv:'團體點數 GV',qpv:'QPV',qdv:'QDV'};
+const localPointOrder={preferred:['pv','ppv','tv','gv','qpv','qdv'],non_supervisor:['ppv','pv','qpv','qdv','tv','gv'],supervisor:['tv','ppv','pv','gv','qpv','qdv']};
+
+function localPointSlice(report,month,metric,generation){
+ const rows=report.result
+  .filter(member=>!generation||member.gen===generation)
+  .map(member=>({...member,points:member.data[month]?.[metric]??null}));
+ const known=rows.filter(member=>member.points!==null);
+ const total=known.reduce((sum,member)=>sum+member.points,0);
+ known.sort((a,b)=>b.points-a.points||a.id.localeCompare(b.id));
+ return {
+  total:known.length&&Number.isFinite(total)?total:null,
+  memberCount:rows.length,
+  missingCount:rows.length-known.length,
+  sorted:known,
+ };
+}
+
+function mountLocalPointView(parent,reports){
+ if(!reports.size)return;
+ const panel=node('div',null,parent,'item');
+ node('h3','本機點數查閱',panel);
+ const bar=node('div',null,panel,'bar');
+ function select(label){
+  const wrapper=node('label',label,bar);
+  return node('select',null,wrapper);
+ }
+ const kind=select('報表');
+ const month=select('月份');
+ const generation=select('代數');
+ const metric=select('點數欄位');
+ for(const source of reports.keys())node('option',names[source],kind).value=source;
+ node('option','全部代數',generation).value='';
+ for(let i=1;i<=6;i++)node('option','第 '+i+' 代',generation).value=String(i);
+ const summary=node('p','',panel);
+ summary.setAttribute('role','status');
+ const detail=node('details',null,panel);
+ node('summary','查看點數明細',detail);
+ const searchLabel=node('label','搜尋姓名或編號',detail);
+ const search=node('input',null,searchLabel);
+ search.type='search';
+ const list=node('div',null,detail);
+ const number=new Intl.NumberFormat('zh-TW',{maximumFractionDigits:4});
+ let slice;
+ function drawRows(){
+  list.replaceChildren();
+  const query=search.value.trim().toLowerCase();
+  const matches=slice.sorted.filter(member=>[member.name,member.id].some(value=>value.toLowerCase().includes(query)));
+  for(const member of matches.slice(0,50)){
+   node('div',(member.name||member.id)+' · '+member.id+' · 第 '+member.gen+' 代 · '+number.format(member.points),list,'item');
+  }
+  if(!matches.length)node('p','沒有可顯示的有效點數。',list);
+  if(matches.length>50)node('p','顯示前 50 筆，可用姓名或編號縮小範圍。',list);
+ }
+ function draw(){
+  const report=reports.get(kind.value);
+  slice=localPointSlice(report,month.value,metric.value,Number(generation.value));
+  const total=slice.total===null?'無可加總的點數':localPointLabels[metric.value]+' 合計 '+number.format(slice.total);
+  summary.textContent=total+'。'+slice.memberCount+' 筆會員，其中 '+slice.missingCount+' 筆缺少有效點數。';
+  search.value='';
+  drawRows();
+ }
+ function chooseMetrics(){
+  const report=reports.get(kind.value);
+  const previous=metric.value;
+  const available=new Set(report.columns.filter(column=>column.month===month.value).map(column=>column.metric));
+  const options=localPointOrder[kind.value].filter(name=>available.has(name));
+  metric.replaceChildren();
+  for(const name of options)node('option',localPointLabels[name],metric).value=name;
+  metric.value=options.includes(previous)?previous:options[0];
+  draw();
+ }
+ function chooseSource(){
+  const previous=month.value;
+  const periods=reports.get(kind.value).months;
+  month.replaceChildren();
+  for(const period of [...periods].reverse())node('option',period,month).value=period;
+  month.value=periods.includes(previous)?previous:periods.at(-1);
+  metric.value='';
+  chooseMetrics();
+ }
+ kind.onchange=chooseSource;
+ month.onchange=chooseMetrics;
+ generation.onchange=metric.onchange=draw;
+ search.oninput=drawRows;
+ kind.value=reports.keys().next().value;
+ chooseSource();
+}
+
 function mountReportPreview(v){
  const box=node('div',null,v,'item');
  node('h2','Excel 本機解析預覽',box);
- node('p','可選優惠顧客、非督導與督導的去識別化 XLSX，各一份。檔案只在目前瀏覽器處理。',box);
+ node('p','選擇你有權處理的優惠顧客、非督導或督導 XLSX，各一份。檔案與查閱結果只在目前頁面處理。',box);
  const input=node('input',null,box);
  input.type='file';
  input.accept='.xlsx';
@@ -84,14 +174,24 @@ function mountReportPreview(v){
  input.setAttribute('aria-label','選擇 BizWorks 點數報表');
  const status=node('p','',box);
  status.setAttribute('role','status');
+ const clearPreview=node('button','清除本機報表',box);
+ clearPreview.disabled=true;
  const output=node('div',null,box);
  let run=0;
+ clearPreview.onclick=()=>{
+  run++;
+  input.value='';
+  output.replaceChildren();
+  status.textContent='已清除本機報表。';
+  clearPreview.disabled=true;
+ };
  input.onchange=async()=>{
   const id=++run;
   output.replaceChildren();
   const files=Array.from(input.files);
   input.value='';
   status.textContent='';
+  clearPreview.disabled=!files.length;
   if(!files.length)return;
   if(files.length>3){
    status.textContent='最多選擇三份報表。';
@@ -132,6 +232,7 @@ function mountReportPreview(v){
   if(uniqueReports){
    node('p','合計不重複會員：'+uniqueMembers+'。',output);
    if(sharedMembers)node('p','有 '+sharedMembers+' 個會員編號出現在不同報表，正式匯入前須確認。',output);
+   mountLocalPointView(output,new Map([...byType].filter(([,group])=>group.length===1).map(([type,[report]])=>[type,report])));
   }
  };
 }
