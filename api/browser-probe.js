@@ -17,36 +17,60 @@ async function browserRequest(path, method, body) {
   return response.json();
 }
 
-function checkChromium(connectUrl) {
-  const target = new URL(connectUrl);
-  if (target.origin !== 'wss://connect.browserbase.com' || target.username || target.password) {
-    throw new Error('invalid_connection_url');
+async function checkChromium(connectUrl) {
+  let target;
+  try {
+    target = new URL(connectUrl);
+  } catch {
+    return 'browser_connection_url_invalid';
   }
-  return new Promise((resolve, reject) => {
+  if (target.origin !== 'wss://connect.browserbase.com' || target.username || target.password) {
+    return 'browser_connection_url_invalid';
+  }
+
+  return new Promise(resolve => {
     const socket = new WebSocket(target);
+    let opened = false;
     let settled = false;
-    const timer = setTimeout(() => finish(false), 4500);
-    function finish(ok) {
+    let targetId;
+    const timer = setTimeout(() => finish(opened ? 'blank_tab_timeout' : 'browser_connection_timeout'), 9000);
+
+    function finish(code) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       socket.close();
-      if (ok) resolve();
-      else reject(new Error('browser_connection_failed'));
+      resolve(code);
     }
+
     socket.addEventListener('open', () => {
-      socket.send(JSON.stringify({ id: 1, method: 'Target.getTargets' }));
+      opened = true;
+      try {
+        socket.send(JSON.stringify({ id: 1, method: 'Target.createTarget', params: { url: 'about:blank' } }));
+      } catch {
+        finish('browser_connection_failed');
+      }
     }, { once: true });
-    socket.addEventListener('error', () => finish(false), { once: true });
-    socket.addEventListener('close', () => finish(false), { once: true });
+    function disconnected() {
+      finish(opened ? 'blank_tab_unverified' : 'browser_connection_failed');
+    }
+    socket.addEventListener('error', disconnected, { once: true });
+    socket.addEventListener('close', disconnected, { once: true });
     socket.addEventListener('message', ({ data }) => {
       try {
         const reply = JSON.parse(data);
-        if (reply.id !== 1) return;
-        const pages = reply.result?.targetInfos.filter(target => target.type === 'page');
-        finish(pages?.length === 1 && pages[0].url === 'about:blank');
+        if (reply.id === 1) {
+          targetId = reply.result?.targetId;
+          if (typeof targetId !== 'string' || !targetId) return finish('blank_tab_unverified');
+          socket.send(JSON.stringify({ id: 2, method: 'Target.getTargetInfo', params: { targetId } }));
+        }
+        if (reply.id === 2) {
+          const info = reply.result?.targetInfo;
+          finish(info?.targetId === targetId && info?.type === 'page' && info.url === 'about:blank'
+            ? 'blank_tab_verified' : 'blank_tab_unverified');
+        }
       } catch {
-        finish(false);
+        finish('blank_tab_unverified');
       }
     });
   });
@@ -107,6 +131,7 @@ module.exports = async function handler(req, res) {
   const result = { created: false, connected: false, closed: false };
   const projectId = process.env.BROWSERBASE_PROJECT_ID;
   let path;
+  let diagnostic = 'session_create_failed';
   try {
     const session = await browserRequest('', 'POST', {
       projectId,
@@ -116,8 +141,8 @@ module.exports = async function handler(req, res) {
     if (typeof session.id !== 'string' || !session.id) throw new Error('missing_session_id');
     path = '/' + encodeURIComponent(session.id);
     result.created = true;
-    await checkChromium(session.connectUrl);
-    result.connected = true;
+    diagnostic = await checkChromium(session.connectUrl);
+    result.connected = diagnostic === 'blank_tab_verified';
   } catch {
     // Return only fixed result codes. Provider errors can contain credentials.
   } finally {
@@ -141,6 +166,7 @@ module.exports = async function handler(req, res) {
       }
     }
   }
+  if (result.connected && !result.closed) diagnostic = 'session_close_unverified';
   const passed = result.created && result.connected && result.closed;
-  return send(passed ? 200 : 502, { code: passed ? 'probe_passed' : 'probe_incomplete', ...result });
+  return send(passed ? 200 : 502, { code: passed ? 'probe_passed' : 'probe_incomplete', ...result, diagnostic });
 };

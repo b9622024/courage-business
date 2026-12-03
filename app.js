@@ -100,7 +100,16 @@ function mountSyncJobs(v){
     };
     report.textContent=messages[result.code]||'測試尚未通過，請查看部署狀態。';
     if(result.code==='probe_incomplete'){
-     report.textContent='建立 '+(result.created?'成功':'未確認')+'、連線 '+(result.connected?'成功':'未確認')+'、關閉 '+(result.closed?'已確認':'未確認')+'。';
+     const details={
+      session_create_failed:'雲端工作階段建立失敗。',
+      browser_connection_url_invalid:'Browserbase 回傳的連線地址無法使用。',
+      browser_connection_timeout:'等待 Chromium 連線逾時。',
+      browser_connection_failed:'Chromium 連線失敗。',
+      blank_tab_timeout:'已連到 Chromium，等待空白分頁驗證逾時。',
+      blank_tab_unverified:'已連到 Chromium，空白分頁驗證未通過。',
+      session_close_unverified:'空白分頁驗證通過，尚未確認工作階段關閉。',
+     };
+     report.textContent='建立 '+(result.created?'成功':'未確認')+'、連線 '+(result.connected?'成功':'未確認')+'、關閉 '+(result.closed?'已確認':'未確認')+'。'+(details[result.diagnostic]||'');
     }
    }catch{
     report.textContent='目前無法取得測試結果。';
