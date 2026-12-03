@@ -2,7 +2,7 @@ const SUPABASE = 'https://omruemtmpqtxdoxfflhi.supabase.co';
 const PUBLISHABLE_KEY = "sb_publishable_UnUTiZ-u0K0H8-zrQ5eyoQ_A4rSLYx1";
 const SESSIONS = 'https://api.browserbase.com/v1/sessions';
 
-const fixtureSummary = require('../examples/sync/summary.json');
+const { parseSyncReport } = require('../report-parser');
 const APP_ORIGIN = 'https://courage-business.vercel.app';
 const FIXTURE_PAGE = '/examples/sync/fixture.html';
 const fixtures = {
@@ -337,10 +337,21 @@ module.exports = async function handler(req, res) {
     const received = Object.keys(acquired);
     const summary = { ...result, diagnostic, elapsedMs, received, saved: false };
     if (!passed) return send(502, { ...summary, code: 'sync_incomplete' });
+    const results = await Promise.allSettled(received.map(async source => {
+      const file = new File([Buffer.from(acquired[source], 'base64')], fixtures[source][0]);
+      const { count, months, invalid } = await parseSyncReport(source, file);
+      if (invalid) throw new Error('invalid_report_points');
+      return [source, { count, months }];
+    }));
+    const parseFailed = received.filter((_, index) => results[index].status === 'rejected');
+    if (parseFailed.length) {
+      return send(422, { ...summary, code: 'sync_parse_failed', parseFailed });
+    }
+    const parsedSummary = Object.fromEntries(results.map(entry => entry.value));
     try {
       const response = await fetch(SUPABASE + '/rest/v1/rpc/save_sync_fixture_receipt', {
         method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(4500),
-        body: JSON.stringify({ p_summary: fixtureSummary }),
+        body: JSON.stringify({ p_summary: parsedSummary }),
       });
       if (!response.ok) throw new Error('fixture_receipt_unverified');
       const receipt = await response.json();

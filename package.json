@@ -1,0 +1,7 @@
+{
+  "name": "courage-business",
+  "private": true,
+  "dependencies": {
+    "@xmldom/xmldom": "0.9.12"
+  }
+}
