@@ -39,6 +39,7 @@ if(tab==='sync'){
  });
 }
 if(tab==='reports')mountDashboardReports(v,selectedReport);
+if(tab==='team')mountDashboardTeam(v);
 if(tab==='tools'){
  node('h1','工具',v,'app-page-title');
   const quota=mountBrowserProbeQuota(tools);
