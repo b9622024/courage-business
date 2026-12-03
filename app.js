@@ -14,7 +14,7 @@ const names={preferred:'優惠顧客',non_supervisor:'非督導',supervisor:'督
 function render(){const v=$('view');v.replaceChildren();if(tab==='overview'){node('h2','經營總覽',v);if(members.some(m=>m.member_id.startsWith('DEMO-CB-')))node('p','目前為虛擬測試資料，非真實績效。',v);const grid=node('div',null,v,'cards');for(const [label,count] of [['會員總數',members.length],...Object.keys(names).slice(0,3).map(k=>[names[k],members.filter(m=>m.member_type===k).length])]){const c=node('div',label,grid,'card');node('strong',count,c)}node('p',batches.length?'已取得報表紀錄：'+batches.length:'尚未匯入資料，不顯示虛構績效。',v);node('p','活躍率與58折資格仍待歷史分母及認列規則驗證。',v)}
 if(tab==='members'){node('h2','會員查詢',v);const input=node('input',null,v);input.placeholder='搜尋姓名或會員編號';const list=node('div',null,v);function draw(){list.replaceChildren();let q=input.value.toLowerCase();const ms=members.filter(m=>(m.member_id+' '+(m.display_name||'')).toLowerCase().includes(q));if(!ms.length)node('p','沒有符合的會員',list);for(const m of ms.slice(0,200)){node('div',(m.display_name||m.member_id)+' · '+names[m.member_type]+' · 第'+m.generation+'代',list,'item')}if(ms.length>200)node('p','請縮小搜尋範圍（顯示前200筆）',list)}input.oninput=draw;draw()}
 if(tab==='ranking'){node('h2','各代個人購貨點數（試算）',v);const months=[...new Set(points.map(p=>p.month))].sort().reverse();if(!months.length){node('p','尚無逐月點數',v);return}const mo=node('select',null,v),gen=node('select',null,v),list=node('div',null,v);for(const m of months){const o=node('option',m,mo);o.value=m}for(let i=1;i<=6;i++){const o=node('option','第'+i+'代',gen);o.value=i}function draw(){list.replaceChildren();const groups=new Map();for(const p of points.filter(p=>p.month===mo.value&&p.generation===Number(gen.value)&&p.ppv!==null)){const a=groups.get(p.member_id)||[];a.push(p);groups.set(p.member_id,a)}const ranked=[...groups].filter(([id,a])=>a.length===1&&Number(a[0].ppv)>0).sort((a,b)=>Number(b[1][0].ppv)-Number(a[1][0].ppv)).slice(0,10);for(const [i,[id,a]] of ranked.entries()){const m=members.find(m=>m.member_id===id);node('div',(i+1)+'. '+(m?.display_name||id)+' · '+a[0].ppv+' VP',list,'item')}if(!ranked.length)node('p','無可排名資料',list);node('p','同月跨報表重複者暫排除；點數口徑仍待驗證。',list)}mo.onchange=gen.onchange=draw;draw()}
-if(tab==='sync'){node('h2','資料同步中心',v);for(const [key,label] of Object.entries(names)){const b=batches.find(b=>b.source===key&&b.status==='applied');node('div',label+'：'+(b?new Date(b.captured_at).toLocaleString('zh-TW'):'尚未同步'),v,'item')}const quota=mountBrowserProbeQuota(v);mountSyncJobs(v,quota);const showReceipt=mountSyncFixtureReceipt(v);mountSyncExample(v,quota,showReceipt);mountReportPreview(v);mountOrgTrendPreview(v);mountCloudDemo(v);node('p','正式匯入與雲端同步尚未啟用。',v);node('p','每日同步額度 '+account.daily_sync_limit+' 次 / AI 額度 '+account.daily_ai_limit+' 次（尚未啟用扣額）',v)}}
+if(tab==='sync'){node('h2','資料同步中心',v);for(const [key,label] of Object.entries(names)){const b=batches.find(b=>b.source===key&&b.status==='applied');node('div',label+'：'+(b?new Date(b.captured_at).toLocaleString('zh-TW'):'尚未同步'),v,'item')}const quota=mountBrowserProbeQuota(v);const showReceipt=mountSyncFixtureReceipt(v,quota);mountSyncJobs(v,quota);mountSyncExample(v,quota,showReceipt);mountReportPreview(v);mountOrgTrendPreview(v);mountCloudDemo(v);node('p','正式匯入與雲端同步尚未啟用。',v);node('p','每日同步額度 '+account.daily_sync_limit+' 次 / AI 額度 '+account.daily_ai_limit+' 次（尚未啟用扣額）',v)}}
 
 'use strict';
 // Local-only XLSX preview. No uploads, no external libraries.
@@ -371,12 +371,13 @@ async function saveSyncFixtureSummary(reports){
  });
 }
 
-function mountSyncFixtureReceipt(v){
+function mountSyncFixtureReceipt(v,quota){
  if(account?.role!=='owner')return;
  const panel=node('div',null,v,'item');
  node('h2','虛擬報表匯入驗收',panel);
- node('p','取得並解析四份虛擬報表，將月度摘要存到你的驗收區。換裝置登入也能查看。',panel);
+ node('p','從雲端取得四份虛擬報表後，直接儲存到你的驗收區。',panel);
  const actions=node('div',null,panel,'bar');
+ const sync=quota?node('button','一鍵同步（虛擬驗收）',actions):null;
  const save=node('button','試跑並匯入虛擬報表',actions);
  const refresh=node('button','重新讀取驗收紀錄',actions);
  const status=node('p','',panel);
@@ -439,6 +440,34 @@ function mountSyncFixtureReceipt(v){
   draw(receipt);
   return receipt.inserted?'四份虛擬報表的摘要已儲存。':'相同版本已儲存，已載入原驗收紀錄。';
  });
+ if(sync)quota.bind(sync,()=>run('後台正在取得四份虛擬報表…',async()=>{
+  const response=await fetch('/api/browser-probe',{
+   method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+   cache:'no-store',body:JSON.stringify({mode:'cloud_sync'}),
+  });
+  const result=await response.json();
+  if(result.code==='sync_saved'&&result.saved===true){
+   draw(result.receipt);
+   return result.receipt.inserted?'一鍵同步完成，四份虛擬報表摘要已儲存。':'一鍵同步完成，已載入同版本的驗收紀錄。';
+  }
+  const messages={
+   login_required:'登入已失效，請重新登入。',
+   owner_required:'此功能限已開通的管理員。',
+   daily_limit_reached:'今天的雲端測試額度已用完。',
+   browserbase_not_configured:'正式環境缺少 Browserbase 設定。',
+   sync_save_unverified:'四份已取得，尚未確認是否儲存成功。先按「重新讀取驗收紀錄」，即可查詢而不必再開瀏覽器。',
+   session_close_unverified:'工作階段關閉尚未確認，這次未進入儲存。',
+   browser_connection_timeout:'等待 Chromium 連線逾時。',
+   browser_connection_failed:'Chromium 連線失敗。',
+   cloud_fixture_page_unverified:'雲端瀏覽器未能開啟虛擬測試頁。',
+  };
+  if(messages[result.code]||messages[result.diagnostic])return messages[result.code]||messages[result.diagnostic];
+  if(Array.isArray(result.received)){
+   const missing=Object.keys(syncExampleFiles).filter(source=>!result.received.includes(source));
+   if(missing.length)return '這次未儲存。尚未取得：'+missing.map(source=>names[source]).join('、')+'。';
+  }
+  return '無法完成一鍵同步。';
+ }));
  refresh.onclick();
  return draw;
 }

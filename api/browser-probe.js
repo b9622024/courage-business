@@ -2,6 +2,7 @@ const SUPABASE = 'https://omruemtmpqtxdoxfflhi.supabase.co';
 const PUBLISHABLE_KEY = "sb_publishable_UnUTiZ-u0K0H8-zrQ5eyoQ_A4rSLYx1";
 const SESSIONS = 'https://api.browserbase.com/v1/sessions';
 
+const fixtureSummary = require('../examples/sync/summary.json');
 const APP_ORIGIN = 'https://courage-business.vercel.app';
 const FIXTURE_PAGE = '/examples/sync/fixture.html';
 const fixtures = {
@@ -232,7 +233,9 @@ module.exports = async function handler(req, res) {
   if (!/^Bearer [\w.-]+$/.test(auth ?? '')) return send(401, { code: 'login_required' });
 
   const mode = req.body?.mode ?? 'blank';
-  if (mode !== 'blank' && mode !== 'cloud_fixtures') return send(400, { code: 'invalid_probe_mode' });
+  if (!['blank', 'cloud_fixtures', 'cloud_sync'].includes(mode)) {
+    return send(400, { code: 'invalid_probe_mode' });
+  }
 
   const headers = { apikey: PUBLISHABLE_KEY, Authorization: auth, 'Content-Type': 'application/json' };
   let quota;
@@ -295,7 +298,7 @@ module.exports = async function handler(req, res) {
     if (typeof session.id !== 'string' || !session.id) throw new Error('missing_session_id');
     path = '/' + encodeURIComponent(session.id);
     result.created = true;
-    if (mode === 'cloud_fixtures') {
+    if (mode !== 'blank') {
       acquired = await fetchCloudFixtures(session.connectUrl, result);
       diagnostic = Object.keys(acquired).length === Object.keys(fixtures).length
         ? 'cloud_fixtures_verified' : 'cloud_fixtures_incomplete';
@@ -330,6 +333,25 @@ module.exports = async function handler(req, res) {
   const filesVerified = mode === 'blank' || Object.keys(acquired).length === Object.keys(fixtures).length;
   const passed = result.created && result.connected && result.closed && filesVerified;
   const elapsedMs = result.created ? Math.round(performance.now() - started) : null;
+  if (mode === 'cloud_sync') {
+    const received = Object.keys(acquired);
+    const summary = { ...result, diagnostic, elapsedMs, received, saved: false };
+    if (!passed) return send(502, { ...summary, code: 'sync_incomplete' });
+    try {
+      const response = await fetch(SUPABASE + '/rest/v1/rpc/save_sync_fixture_receipt', {
+        method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(4500),
+        body: JSON.stringify({ p_summary: fixtureSummary }),
+      });
+      if (!response.ok) throw new Error('fixture_receipt_unverified');
+      const receipt = await response.json();
+      if (typeof receipt?.inserted !== 'boolean' || typeof receipt.savedAt !== 'string' || !receipt.summary) {
+        throw new Error('fixture_receipt_unverified');
+      }
+      return send(200, { ...summary, code: 'sync_saved', saved: true, receipt });
+    } catch {
+      return send(503, { ...summary, code: 'sync_save_unverified' });
+    }
+  }
   return send(passed ? 200 : 502, {
     code: passed ? 'probe_passed' : 'probe_incomplete', ...result, diagnostic, elapsedMs,
     ...(mode === 'cloud_fixtures' ? { fixtures: acquired } : {}),
