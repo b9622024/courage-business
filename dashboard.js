@@ -449,6 +449,19 @@ function compareMemberActivity(directory,period,generation){
  return result;
 }
 
+function followUpKey(accountId,period,memberId){
+ return 'courage-follow-up:'+JSON.stringify([accountId,period,memberId]);
+}
+
+function readFollowUp(key){
+ try{
+  const value=JSON.parse(localStorage.getItem(key)??'null');
+  return {done:value?.done===true,note:typeof value?.note==='string'?value.note:''};
+ }catch{
+  return {done:false,note:''};
+ }
+}
+
 function mountTeamActivityChanges(parent,directory,openMember){
  const panel=node('section',null,parent,'growth-card team-panel');
  node('h2','會員活躍變化',panel);
@@ -462,25 +475,78 @@ function mountTeamActivityChanges(parent,directory,openMember){
  for(const [key,title] of [['inactive','上月活躍，本月無正點數'],['activated','本月轉為正點數'],['unknown','兩個月資料不足或有衝突']]){
   node('option',title,filter).value=key;
  }
+ const followLabel=node('label','追蹤狀態',panel);
+ const followFilter=node('select',null,followLabel);
+ for(const [value,title] of [['all','全部'],['pending','待追蹤'],['done','已追蹤']])node('option',title,followFilter).value=value;
+ const progress=node('p','',panel,'metric-caption');
+ const feedback=node('p','',panel,'metric-caption');
+ feedback.setAttribute('role','status');
  const entries=node('ul',null,panel,'team-ranking');
+ const accountId=owner;
  let current;
- function showList(){
+ let currentPeriod;
+ function showList(focusMember){
   entries.replaceChildren();
   const members=current?.[filter.value]??[];
-  if(!members.length)node('li','沒有符合這個條件的會員。',entries,'empty-rank');
-  for(const member of members){
+  const canTrack=Boolean(current)&&filter.value==='inactive';
+  followLabel.hidden=progress.hidden=!canTrack;
+  followFilter.disabled=!canTrack;
+  const byMember=canTrack?members.map(member=>{
+   const key=followUpKey(accountId,currentPeriod,member.id);
+   return {member,key,entry:readFollowUp(key)};
+  }):members.map(member=>({member}));
+  const done=byMember.filter(row=>row.entry?.done).length;
+  progress.textContent=canTrack?(members.length-done)+' 位待追蹤 · '+done+' 位已追蹤。進度與備註儲存在此裝置。':'';
+  const visible=byMember.filter(({entry})=>!canTrack||followFilter.value==='all'||(followFilter.value==='done')===entry.done);
+  if(!visible.length)node('li','沒有符合這個條件的會員。',entries,'empty-rank');
+  let focusTarget;
+  for(const {member,key,entry} of visible){
    const item=node('li',null,entries);
    const button=node('button',member.name,item);
    button.type='button';
    button.onclick=()=>openMember(member.id);
+   if(!canTrack)continue;
+   const disclosure=node('details',null,item,'team-details');
+   const summary=node('summary',entry.done?'已追蹤 · 編輯紀錄':'待追蹤 · 記錄進度',disclosure);
+   const form=node('form',null,disclosure);
+   const statusLabel=node('label','狀態',form);
+   const status=node('select',null,statusLabel);
+   node('option','待追蹤',status).value='pending';
+   node('option','已追蹤',status).value='done';
+   status.value=entry.done?'done':'pending';
+   const noteLabel=node('label','追蹤備註',form);
+   const note=node('textarea',null,noteLabel);
+   note.rows=2;
+   note.maxLength=240;
+   note.value=entry.note;
+   const save=node('button','儲存追蹤紀錄',form);
+   save.type='submit';
+   if(member.id===focusMember)focusTarget=summary;
+   form.onsubmit=event=>{
+    event.preventDefault();
+    try{
+     const updated={done:status.value==='done',note:note.value.trim().slice(0,240)};
+     if(updated.done||updated.note)localStorage.setItem(key,JSON.stringify(updated));
+     else localStorage.removeItem(key);
+    }catch{
+     feedback.textContent='此裝置無法儲存追蹤紀錄。';
+     return;
+    }
+    feedback.textContent='已儲存 '+member.name+' 的追蹤紀錄。';
+    showList(member.id);
+   };
   }
+  if(focusMember)(focusTarget??followFilter).focus();
  }
- filter.onchange=showList;
+
+ filter.onchange=followFilter.onchange=()=>{feedback.textContent='';showList();};
  return (period,generation,hasPrior)=>{
+  feedback.textContent='';
+  currentPeriod=period;
   filter.disabled=!hasPrior;
   current=hasPrior?compareMemberActivity(directory,period,generation):null;
   totals.textContent=hasPrior
-   ?'第 '+generation+' 代：'+current.inactive.length+' 位本月無正點數、'+current.activated.length+' 位本月開始有正點數、'+current.unknown.length+' 位無法比較。'
+   ?'第 '+generation+' 代：'+current.inactive.length+' 位本月無正點數、'+current.activated.length+' 位本月轉為正點數、'+current.unknown.length+' 位無法比較。'
    :'上個月沒有可比較的團隊資料。';
   entries.hidden=!hasPrior;
   showList();
