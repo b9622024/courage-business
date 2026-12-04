@@ -637,6 +637,17 @@ function rankPointContributors(directory,period,source,metric){
 
 const goalMonthCounts=[1,2,3];
 
+function filterDashboardGeneration(directory,period,generation){
+ if(generation==='all')return directory;
+ return directory.filter(member=>memberActivity(member,period).gen===Number(generation));
+}
+
+function rankPointDeclines(directory,period,source,metric){
+ return rankPointContributors(directory,period,source,metric)
+  .filter(entry=>entry.change<0)
+  .sort((a,b)=>a.change-b.change||b.value-a.value);
+}
+
 function goalPointTotals(directory,period,metric,count){
  const periods=[period];
  while(periods.length<count)periods.push(previousDashboardMonth(periods.at(-1)));
@@ -686,10 +697,21 @@ function mountDecisionDashboard(parent,data){
  const monthLabel=node('label','查看月份',panel);
  const month=node('select',null,monthLabel);
  for(const period of periods)node('option',period.replace('-','/'),month).value=period;
+ const generationLabel=node('label','查看代數',panel);
+ const generation=node('select',null,generationLabel);
+ node('option','全部代數',generation).value='all';
+ for(const gen of generations)node('option','第 '+gen+' 代',generation).value=String(gen);
+ function selectedMembers(){
+  return filterDashboardGeneration(data.memberDirectory,month.value,generation.value);
+ }
 
  const follow=node('section',null,panel);
  const followTitle=node('h3','值得跟進',follow);
  followTitle.tabIndex=-1;
+ const reasonLabel=node('label','跟進原因',follow);
+ const reason=node('select',null,reasonLabel);
+ node('option','上月有正點數，本月沒有',reason).value='inactive';
+ node('option','本月仍有正點數，但下滑',reason).value='decline';
  const followNotice=node('p','',follow,'metric-caption');
  followNotice.setAttribute('role','status');
  const followList=node('div',null,follow);
@@ -733,18 +755,27 @@ function mountDecisionDashboard(parent,data){
    node('span',describe(item),row);
    decorate?.(row,item.member);
   }
+  return list;
  }
  function drawFollow(){
   followList.replaceChildren();
-  if(!data.teamMonths[previousDashboardMonth(month.value)]){
+  const decline=reason.value==='decline';
+  if(!decline&&!data.teamMonths[previousDashboardMonth(month.value)]){
    node('p','缺少上月資料，暫無可比較的跟進名單。',followList,'metric-caption');
    return;
   }
-  const list=compareMemberActivity(data.memberDirectory,month.value,null).inactive;
+  const {source,metric:field}=leaderboardMetrics[metric.value];
+  const directory=selectedMembers();
+  const list=decline?rankPointDeclines(directory,month.value,source,field)
+   :compareMemberActivity(directory,month.value,null).inactive.map(member=>({member}));
   const keyFor=member=>followUpKey(owner,month.value,member.id);
-  const pending=list.filter(member=>!readFollowUp(keyFor(member),data.notes).done);
-  const completed=list.filter(member=>readFollowUp(keyFor(member),data.notes).done);
-  node('p',pending.length+' 位待跟進，'+completed.length+' 位已追蹤。這些會員上月有正點數，本月無正點數。',followList,'metric-caption');
+  const pending=[],completed=[];
+  for(const entry of list){
+   const group=readFollowUp(keyFor(entry.member),data.notes).done?completed:pending;
+   group.push(entry);
+  }
+  node('p',pending.length+' 位待跟進，'+completed.length+' 位已追蹤。',followList,'metric-caption');
+  if(decline)node('p',leaderboardMetrics[metric.value].label+' · 依下滑點數排序。點數欄位可在下方貢獻排行切換。',followList,'metric-caption');
   if(data.notes)node('p','本機 Excel 的追蹤狀態與備註暫存在此分頁。',followList,'metric-caption');
   const toggle=node('button',showCompleted?'查看待跟進':'查看已追蹤',followList);
   toggle.type='button';
@@ -754,35 +785,44 @@ function mountDecisionDashboard(parent,data){
    followTitle.focus();
   };
   const selected=showCompleted?completed:pending;
-  writeRows(followList,selected.slice(0,5).map(member=>({member})),
-   ({member})=>'第 '+memberActivity(member,month.value).gen+' 代',
-   undefined,undefined,showCompleted?'這個月份還沒有已追蹤的會員。':'這個月份沒有符合條件的待跟進會員。',(row,member)=>{
-    const action=node('button',showCompleted?'改回待跟進':'標記已追蹤',row);
-    action.type='button';
-    action.setAttribute('aria-label',member.name+'：'+action.textContent);
-    action.onclick=()=>{
-     const key=keyFor(member);
-     const entry=readFollowUp(key,data.notes);
-     try{
-      writeFollowUp(key,{...entry,done:!showCompleted},data.notes);
-     }catch{
-      followNotice.textContent='無法儲存追蹤狀態，請再試一次。';
-      return;
-     }
-     followNotice.textContent=member.name+(showCompleted?'已改回待跟進。':'已標記為已追蹤。');
-     drawFollow();
-     followTitle.focus();
-    };
-   });
-  if(selected.length>5)node('p','首頁顯示前 5 位，全部名單可在團隊頁按代數查看。',followList,'metric-caption');
+  function renderFollowRows(destination,items){
+   return writeRows(destination,items,({member,value,change})=>decline
+    ?'少 '+dashboardNumber.format(-change)+' 點 · 本月 '+dashboardNumber.format(value)+' 點'
+    :'第 '+memberActivity(member,month.value).gen+' 代',
+    decline?source:undefined,decline?field:undefined,
+    showCompleted?'這個月份還沒有已追蹤的會員。':'這個月份沒有符合條件的待跟進會員。',(row,member)=>{
+     const action=node('button',showCompleted?'改回待跟進':'標記已追蹤',row);
+     action.type='button';
+     action.setAttribute('aria-label',member.name+'：'+action.textContent);
+     action.onclick=()=>{
+      const key=keyFor(member);
+      const entry=readFollowUp(key,data.notes);
+      try{
+       writeFollowUp(key,{...entry,done:!showCompleted},data.notes);
+      }catch{
+       followNotice.textContent='無法儲存追蹤狀態，請再試一次。';
+       return;
+      }
+      followNotice.textContent=member.name+(showCompleted?'已改回待跟進。':'已標記為已追蹤。');
+      drawFollow();
+      followTitle.focus();
+     };
+    });
+  }
+  renderFollowRows(followList,selected.slice(0,5));
+  if(selected.length>5){
+   const more=node('details',null,followList);
+   node('summary','查看其餘 '+(selected.length-5)+' 位',more);
+   renderFollowRows(more,selected.slice(5)).start=6;
+  }
  }
  function drawContributors(){
   ranking.replaceChildren();
   const {source,metric:field}=leaderboardMetrics[metric.value];
-  const contributors=rankPointContributors(data.memberDirectory,month.value,source,field);
+  const contributors=rankPointContributors(selectedMembers(),month.value,source,field);
   const growth=rankingMode.value==='growth';
   const sorted=growth?contributors.filter(entry=>entry.change>0).sort((a,b)=>b.change-a.change||b.value-a.value):contributors;
-  node('p',growth?'以同一報表、同一欄位比較連續兩個月。上月缺值的會員不列入。':'占比以當月這份報表的正點數合計計算。',ranking,'metric-caption');
+  node('p',growth?'以同一報表、同一欄位比較連續兩個月。上月缺值的會員不列入。':'占比以所選代數在當月同一報表的正點數合計計算。',ranking,'metric-caption');
   writeRows(ranking,sorted.slice(0,5),({value,share,change})=>{
    const total=dashboardNumber.format(value)+' 點';
    if(growth)return '增加 '+dashboardNumber.format(change)+' 點 · 當月 '+total;
@@ -843,14 +883,14 @@ function mountDecisionDashboard(parent,data){
    }
   };
   example.onclick=()=>{
-   const {entries}=goalPointTotals(data.memberDirectory,month.value,field.value,Number(span.value));
+   const {entries}=goalPointTotals(selectedMembers(),month.value,field.value,Number(span.value));
    const best=entries.reduce((max,{value})=>Math.max(max,value),0);
    if(!best)return;
    input.value=String(Number((best*1.1).toPrecision(9)));
    drawGoal();
   };
   function drawGoal(){
-   const {entries,missing,periods:window}=goalPointTotals(data.memberDirectory,month.value,field.value,Number(span.value));
+   const {entries,missing,periods:window}=goalPointTotals(selectedMembers(),month.value,field.value,Number(span.value));
    example.disabled=!entries.some(({value})=>value>0);
    list.replaceChildren();
    const target=input.valueAsNumber;
@@ -871,7 +911,7 @@ function mountDecisionDashboard(parent,data){
  }
  const updateSupervisor=mountGoal('接近督導門檻試算','supervisor');
  const updateDiscount=mountGoal('接近 58 折門檻試算','discount');
- month.onchange=()=>{
+ month.onchange=generation.onchange=()=>{
   detail.hidden=true;
   showCompleted=false;
   followNotice.textContent='';
@@ -880,7 +920,9 @@ function mountDecisionDashboard(parent,data){
   updateSupervisor();
   updateDiscount();
  };
- metric.onchange=rankingMode.onchange=drawContributors;
+ reason.onchange=()=>{showCompleted=false;followNotice.textContent='';drawFollow();};
+ metric.onchange=()=>{followNotice.textContent='';drawFollow();drawContributors();};
+ rankingMode.onchange=drawContributors;
  drawFollow();
  drawContributors();
  return panel;
