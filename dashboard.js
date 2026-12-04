@@ -106,6 +106,23 @@ function dashboardPeriods(report,metric){
  return Object.keys(report.months).filter(month=>Number.isFinite(report.months[month][metric])).sort();
 }
 
+function previousDashboardMonth(period){
+ const [year,month]=period.split('-').map(Number);
+ return month===1?(year-1)+'-12':year+'-'+String(month-1).padStart(2,'0');
+}
+
+function reportMonthChange(report,metric,period){
+ const value=report.months[period]?.[metric];
+ const prior=report.months[previousDashboardMonth(period)]?.[metric];
+ return Number.isFinite(value)&&Number.isFinite(prior)?value-prior:null;
+}
+
+function showMonthChange(parent,change){
+ if(change===null)return;
+ const prefix=change>0?'+':'';
+ node('small','較上月 '+prefix+dashboardNumber.format(change),parent,change<0?'month-down':'month-change');
+}
+
 function showDashboardCards(parent,data,openReport){
  const grid=node('div',null,parent,'dashboard-grid');
  for(const [source,info] of Object.entries(dashboardSources)){
@@ -123,6 +140,7 @@ function showDashboardCards(parent,data,openReport){
   const latest=periods.at(-1);
   node('strong',latest?dashboardNumber.format(report.months[latest][info.metric]):'待同步',card,latest?'metric-value':'metric-empty');
   node('span',latest?info.label+' · '+latest.replace('-','/'):info.label,card,'metric-caption');
+  if(latest)showMonthChange(card,reportMonthChange(report,info.metric,latest));
  }
 }
 
@@ -186,7 +204,7 @@ function mountAppDashboard(parent,openReport){
    try{localStorage.setItem('courage-report-dashboard:'+viewOwner,JSON.stringify(next));}catch{}
    if(!hero.isConnected)return;
    draw();
-   status.textContent='已更新 4 份模擬報表。';
+   status.textContent='已更新 4 份模擬報表。點選下方報表可查看月度明細。';
   }catch(error){
    if(hero.isConnected)status.textContent=error.message;
   }finally{
@@ -206,11 +224,8 @@ function reportMonthRows(report,metric){
  return Object.keys(report.months).sort().reverse()
   .filter(period=>period>=periods[0]&&period<=periods.at(-1))
   .map(period=>{
-   const [year,month]=period.split('-').map(Number);
-   const previous=month===1?(year-1)+'-12':year+'-'+String(month-1).padStart(2,'0');
    const value=report.months[period]?.[metric];
-   const prior=report.months[previous]?.[metric];
-   return {period,value,change:Number.isFinite(value)&&Number.isFinite(prior)?value-prior:null};
+   return {period,value,change:reportMonthChange(report,metric,period)};
   });
 }
 
@@ -226,6 +241,7 @@ function mountDashboardReports(parent,selected){
  const detail=node('section',null,parent,'growth-card report-readout');
  let current=dashboardSources[selected]?selected:'preferred';
  const buttons=[];
+ let showAllMonths=false;
  function draw(){
   detail.replaceChildren();
   for(const [source,button] of buttons)button.setAttribute('aria-pressed',String(source===current));
@@ -240,28 +256,36 @@ function mountDashboardReports(parent,selected){
   select.value=metrics.includes(info.metric)?info.metric:metrics[0]??'';
   select.disabled=!metrics.length;
   const list=node('div',null,detail,'month-results');
+  list.id='report-month-results';
+  const history=node('button','',detail);
+  history.type='button';
+  history.setAttribute('aria-controls',list.id);
   function drawMonthRows(){
    list.replaceChildren();
    const rows=reportMonthRows(report,select.value);
+   history.hidden=rows.length<=6;
+   history.textContent=showAllMonths?'收合至最近 6 個月':'查看全部 '+rows.length+' 個月';
+   history.setAttribute('aria-expanded',String(showAllMonths&&!history.hidden));
    if(!rows.length)node('p','這份報表沒有可查閱的點數。',list);
-   for(const {period,value,change} of rows){
+   for(const {period,value,change} of (showAllMonths?rows:rows.slice(0,6))){
     const row=node('div',null,list,'month-row');
     node('span',period.replace('-','/'),row);
     const numbers=node('div',null,row,'report-month-numbers');
     node('strong',Number.isFinite(value)?dashboardNumber.format(value):'缺值',numbers);
-    if(change!==null){
-     const prefix=change>0?'+':'';
-     node('small','較上月 '+prefix+dashboardNumber.format(change),numbers,change<0?'month-down':'month-change');
-    }
+    showMonthChange(numbers,change);
    }
   }
+  history.onclick=()=>{
+   showAllMonths=!showAllMonths;
+   drawMonthRows();
+  };
   select.onchange=drawMonthRows;
   drawMonthRows();
  }
  for(const [source,info] of Object.entries(dashboardSources)){
   const button=node('button',info.title,controls);
   button.type='button';
-  button.onclick=()=>{current=source;draw();};
+  button.onclick=()=>{if(current!==source){current=source;showAllMonths=false;draw();}};
   buttons.push([source,button]);
  }
  draw();
