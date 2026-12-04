@@ -128,7 +128,10 @@ async function syncAppDemo(state){
   try{
    const reports=Object.fromEntries([...state.files].map(([source,result])=>[source,result.summary]));
    const workbooks=Object.fromEntries([...state.files].filter(([,result])=>result.workbook).map(([source,result])=>[source,result.workbook]));
-   state.snapshot={syncedAt:Date.now(),reports,teamMonths:calculateTeamMonths(workbooks)};
+   state.snapshot={
+    syncedAt:Date.now(),reports,teamMonths:calculateTeamMonths(workbooks),
+    memberDirectory:buildMemberDirectory(workbooks),
+   };
    state.phase='complete';
    state.saved=true;
    try{localStorage.setItem('courage-report-dashboard:'+syncOwner,JSON.stringify(state.snapshot));}catch{state.saved=false;}
@@ -257,8 +260,8 @@ const reportMetricLabels={
  gv:'團體點數 GV',qpv:'QPV',qdv:'QDV',ro:'RO',
 };
 
-function reportMonthRows(report,metric){
- const periods=dashboardPeriods(report,metric);
+function reportMonthRows(report,metric,includeMissing=false){
+ const periods=includeMissing?Object.keys(report.months).filter(period=>Object.hasOwn(report.months[period],metric)).sort():dashboardPeriods(report,metric);
  if(!periods.length)return [];
  return Object.keys(report.months).sort().reverse()
   .filter(period=>period>=periods[0]&&period<=periods.at(-1))
@@ -330,6 +333,102 @@ function mountDashboardReports(parent,selected){
  draw();
 }
 
+function buildMemberDirectory(workbooks){
+ const members=new Map();
+ for(const [source,report] of Object.entries(workbooks)){
+  for(const {id,name,rank,gen,data} of report.result){
+   const member=members.get(id)??{id,name:name||id,reports:{}};
+   if(member.name===id&&name)member.name=name;
+   member.reports[source]={rank,gen,months:data};
+   members.set(id,member);
+  }
+ }
+ return [...members.values()].sort((a,b)=>a.name.localeCompare(b.name,'zh-TW')||a.id.localeCompare(b.id));
+}
+
+function mountTeamMemberDetails(parent,directory){
+ const panel=node('section',null,parent,'growth-card team-panel');
+ node('h2','會員點數明細',panel);
+ const details=node('div',null,panel);
+ if(!directory){
+  node('p','回首頁同步一次，即可查看會員的逐月點數。',details);
+  return null;
+ }
+ if(!directory.length){
+  node('p','這批報表沒有可查詢的會員。',details);
+  return null;
+ }
+ const label=node('label','搜尋會員',panel);
+ const search=node('input',null,label);
+ search.type='search';
+ search.placeholder='姓名或會員編號';
+ const results=node('div',null,panel);
+ panel.append(details);
+ const members=new Map(directory.map(member=>[member.id,member]));
+
+ function openMember(id,preferredSource,preferredMetric){
+  const member=members.get(id);
+  if(!member)return;
+  details.replaceChildren();
+  const title=node('h3',member.name,details);
+  title.tabIndex=-1;
+  node('p','會員編號 '+member.id,details,'metric-caption');
+  const sourceLabel=node('label','報表來源',details);
+  const sourceSelect=node('select',null,sourceLabel);
+  for(const key of Object.keys(member.reports)){
+   node('option',dashboardSources[key].title,sourceSelect).value=key;
+  }
+  if(member.reports[preferredSource])sourceSelect.value=preferredSource;
+  const content=node('div',null,details);
+  function drawSource(){
+   content.replaceChildren();
+   const source=sourceSelect.value;
+   const report=member.reports[source];
+   node('p',['第 '+report.gen+' 代',report.rank].filter(Boolean).join(' · '),content,'metric-caption');
+   const metricLabel=node('label','點數欄位',content);
+   const metricSelect=node('select',null,metricLabel);
+   const fields=new Set(Object.values(report.months).flatMap(month=>Object.keys(month)));
+   const metrics=Object.keys(reportMetricLabels).filter(key=>fields.has(key));
+   for(const key of metrics)node('option',reportMetricLabels[key],metricSelect).value=key;
+   const initial=preferredMetric??dashboardSources[source].metric;
+   if(metrics.includes(initial))metricSelect.value=initial;
+   const list=node('div',null,content,'month-results');
+   function drawMonths(){
+    list.replaceChildren();
+    const rows=reportMonthRows(report,metricSelect.value,true);
+    if(!rows.length)node('p','沒有逐月點數紀錄。',list);
+    for(const {period,value,change} of rows){
+     const row=node('div',null,list,'month-row');
+     node('span',period.replace('-','/'),row);
+     const numbers=node('div',null,row,'report-month-numbers');
+     node('strong',Number.isFinite(value)?dashboardNumber.format(value):'缺值',numbers);
+     showMonthChange(numbers,change);
+    }
+   }
+   metricSelect.onchange=drawMonths;
+   drawMonths();
+  }
+  sourceSelect.onchange=()=>{preferredMetric=undefined;drawSource();};
+  drawSource();
+  title.focus();
+ }
+
+ search.oninput=()=>{
+  results.replaceChildren();
+  const query=search.value.trim().toLocaleLowerCase();
+  if(!query)return;
+  const matches=directory.filter(({id,name})=>name.toLocaleLowerCase().includes(query)||id.toLocaleLowerCase().includes(query));
+  if(!matches.length)node('p','沒有符合的會員。',results);
+  for(const {id,name} of matches.slice(0,10)){
+   const button=node('button',name+' · '+id,results);
+   button.type='button';
+   button.onclick=()=>openMember(id);
+  }
+  if(matches.length>10)node('p','顯示前 10 筆。可輸入更多姓名或編號縮小範圍。',results,'metric-caption');
+ };
+ return openMember;
+}
+
 function mountDashboardTeam(parent){
  const data=readAppDemo();
  const periods=Object.keys(data?.teamMonths??{}).sort().reverse();
@@ -357,6 +456,7 @@ function mountDashboardTeam(parent){
  const rankTitle=node('h2','各代 Top 10',ranking);
  const rankCopy=node('p','',ranking,'metric-caption');
  const ranks=node('ol',null,ranking,'team-ranking');
+ const openMember=mountTeamMemberDetails(parent,data.memberDirectory);
  function drawRanking(){
   const report=data.teamMonths[month.value];
   const rows=report.rankings[metric.value][generation.value];
@@ -370,7 +470,17 @@ function mountDashboardTeam(parent){
   for(const [index,person] of rows.entries()){
    const li=node('li',null,ranks,'team-rank');
    node('span',String(index+1),li,'rank-position');
-   node('span',person.name,li,'rank-member');
+   if(openMember){
+    const button=node('button',person.name,li,'rank-member');
+    button.type='button';
+    button.setAttribute('aria-label','查看 '+person.name+' 的點數明細');
+    button.onclick=()=>{
+     const {source,metric:pointsMetric}=leaderboardMetrics[metric.value];
+     openMember(person.id,source,pointsMetric);
+    };
+   }else{
+    node('span',person.name,li,'rank-member');
+   }
    node('strong',dashboardNumber.format(person.amount),li);
   }
  }
