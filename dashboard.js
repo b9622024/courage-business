@@ -628,19 +628,37 @@ function mountTeamActivityChanges(parent,directory,openMember,notes){
 function rankPointContributors(directory,period,source,metric){
  const entries=directory.flatMap(member=>{
   const value=member.reports[source]?.months[period]?.[metric];
-  return Number.isFinite(value)&&value>0?[{member,value}]:[];
+  return Number.isFinite(value)&&value>0?[{member,value,change:reportMonthChange(member.reports[source],metric,period)}]:[];
  });
  const total=entries.reduce((sum,entry)=>sum+entry.value,0);
  return entries.sort((a,b)=>b.value-a.value||a.member.id.localeCompare(b.member.id))
   .map(entry=>({...entry,share:entry.value/total*100}));
 }
 
-function findNearPointGoal(directory,period,metric,target){
- if(!Number.isFinite(target)||target<=0)return [];
- return directory.flatMap(member=>{
-  const value=member.reports.non_supervisor?.months[period]?.[metric];
+const goalMonthCounts=[1,2,3];
+
+function goalPointTotals(directory,period,metric,count){
+ const periods=[period];
+ while(periods.length<count)periods.push(previousDashboardMonth(periods.at(-1)));
+ const entries=[];
+ let missing=0;
+ for(const member of directory){
+  const report=member.reports.non_supervisor;
+  if(!report)continue;
+  const values=periods.map(month=>report.months[month]?.[metric]);
+  if(!values.every(Number.isFinite)){
+   missing++;
+   continue;
+  }
+  entries.push({member,value:values.reduce((total,value)=>total+value,0)});
+ }
+ return {entries,missing,periods};
+}
+
+function findNearPointGoal(entries,target){
+ return entries.flatMap(({member,value})=>{
   const gap=target-value;
-  return Number.isFinite(value)&&value>0&&gap>0&&gap<=target/5?[{member,value,gap}]:[];
+  return value>0&&gap>0&&gap<=target/5?[{member,value,gap}]:[];
  }).sort((a,b)=>a.gap-b.gap||a.member.id.localeCompare(b.member.id));
 }
 
@@ -649,7 +667,9 @@ const goalPointFields=['ppv','qpv','qdv'];
 function readDashboardGoal(key){
  try{
   const saved=JSON.parse(localStorage.getItem(key)??'null');
-  if(saved?.target>0&&Number.isFinite(saved.target)&&goalPointFields.includes(saved.field))return saved;
+  if(saved?.target>0&&Number.isFinite(saved.target)&&goalPointFields.includes(saved.field)){
+   return {...saved,months:goalMonthCounts.includes(saved.months)?saved.months:1};
+  }
  }catch{}
  return null;
 }
@@ -686,10 +706,14 @@ function mountDecisionDashboard(parent,data){
   const latestWithPoints=periods.find(period=>data.memberDirectory.some(member=>member.reports[source]?.months[period]?.[field]>0));
   if(latestWithPoints)month.value=latestWithPoints;
  }
+ const rankingLabel=node('label','排行方式',contributions);
+ const rankingMode=node('select',null,rankingLabel);
+ node('option','當月點數最高',rankingMode).value='total';
+ node('option','較上月增加最多',rankingMode).value='growth';
  const ranking=node('div',null,contributions);
  const goals=node('section',null,panel);
  node('h3','接近門檻的會員',goals);
- node('p','以非督導報表單月點數試算。輸入你的追蹤門檻，列出差距在門檻 20% 以內的人。這項試算無法判定正式資格。',goals,'metric-caption');
+ node('p','以非督導報表最近 1 至 3 個月的點數試算，列出差距在門檻 20% 以內的人。缺任何一個月的點數就不列入。這項試算無法判定正式資格。',goals,'metric-caption');
  const detail=node('div',null,panel);
  detail.hidden=true;
  let openDetails;
@@ -756,9 +780,14 @@ function mountDecisionDashboard(parent,data){
   ranking.replaceChildren();
   const {source,metric:field}=leaderboardMetrics[metric.value];
   const contributors=rankPointContributors(data.memberDirectory,month.value,source,field);
-  node('p','占比以當月這份報表的正點數合計計算，只比較同一點數欄位。',ranking,'metric-caption');
-  writeRows(ranking,contributors.slice(0,5),({value,share})=>dashboardNumber.format(value)+' 點 · '+dashboardNumber.format(share)+'%',
-   source,field,'這個月份沒有正點數。');
+  const growth=rankingMode.value==='growth';
+  const sorted=growth?contributors.filter(entry=>entry.change>0).sort((a,b)=>b.change-a.change||b.value-a.value):contributors;
+  node('p',growth?'以同一報表、同一欄位比較連續兩個月。上月缺值的會員不列入。':'占比以當月這份報表的正點數合計計算。',ranking,'metric-caption');
+  writeRows(ranking,sorted.slice(0,5),({value,share,change})=>{
+   const total=dashboardNumber.format(value)+' 點';
+   if(growth)return '增加 '+dashboardNumber.format(change)+' 點 · 當月 '+total;
+   return total+' · '+dashboardNumber.format(share)+'%';
+  },source,field,growth?'這個月份沒有可確認的正點數成長。':'這個月份沒有正點數。');
  }
  function mountGoal(title,id){
   const key='courage-point-goal:'+JSON.stringify([owner,id]);
@@ -775,6 +804,10 @@ function mountDecisionDashboard(parent,data){
   const saved=readDashboardGoal(key);
   field.value=saved?.field??'ppv';
   if(saved)input.value=String(saved.target);
+  const spanLabel=node('label','累計月份',box);
+  const span=node('select',null,spanLabel);
+  for(const count of goalMonthCounts)node('option',count===1?'選定月份':'含選定月份，近 '+count+' 個月',span).value=String(count);
+  span.value=String(saved?.months??1);
   const example=node('button','帶入示範門檻',box);
   example.type='button';
   const save=node('button','儲存試算門檻',box);
@@ -789,7 +822,7 @@ function mountDecisionDashboard(parent,data){
    const target=input.valueAsNumber;
    if(!Number.isFinite(target)||target<=0)return;
    try{
-    localStorage.setItem(key,JSON.stringify({target,field:field.value}));
+    localStorage.setItem(key,JSON.stringify({target,field:field.value,months:Number(span.value)}));
     goalNotice.textContent='門檻已儲存在此裝置。';
     clear.hidden=false;
    }catch{
@@ -801,6 +834,7 @@ function mountDecisionDashboard(parent,data){
     localStorage.removeItem(key);
     input.value='';
     field.value='ppv';
+    span.value='1';
     clear.hidden=true;
     goalNotice.textContent='已清除儲存的門檻。';
     drawGoal();
@@ -809,16 +843,15 @@ function mountDecisionDashboard(parent,data){
    }
   };
   example.onclick=()=>{
-   const first=rankPointContributors(data.memberDirectory,month.value,'non_supervisor',field.value)[0];
-   if(!first)return;
-   input.value=String(Number((first.value*1.1).toPrecision(9)));
+   const {entries}=goalPointTotals(data.memberDirectory,month.value,field.value,Number(span.value));
+   const best=entries.reduce((max,{value})=>Math.max(max,value),0);
+   if(!best)return;
+   input.value=String(Number((best*1.1).toPrecision(9)));
    drawGoal();
   };
   function drawGoal(){
-   example.disabled=!data.memberDirectory.some(member=>{
-    const points=member.reports.non_supervisor?.months[month.value]?.[field.value];
-    return Number.isFinite(points)&&points>0;
-   });
+   const {entries,missing,periods:window}=goalPointTotals(data.memberDirectory,month.value,field.value,Number(span.value));
+   example.disabled=!entries.some(({value})=>value>0);
    list.replaceChildren();
    const target=input.valueAsNumber;
    save.disabled=!Number.isFinite(target)||target<=0;
@@ -826,11 +859,13 @@ function mountDecisionDashboard(parent,data){
     node('p','請輸入大於 0 的門檻點數。',list,'metric-caption');
     return;
    }
-   const candidates=findNearPointGoal(data.memberDirectory,month.value,field.value,target);
+   const range=window.length===1?window[0]:window.at(-1)+' 至 '+window[0];
+   node('p',range+' · '+entries.length+' 位資料完整，'+missing+' 位資料不足。',list,'metric-caption');
+   const candidates=findNearPointGoal(entries,target);
    writeRows(list,candidates,({value,gap})=>dashboardNumber.format(value)+' 點，差 '+dashboardNumber.format(gap)+' 點',
     'non_supervisor',field.value,'這個月份沒有符合試算條件的會員。');
   }
-  input.oninput=field.onchange=()=>{goalNotice.textContent='';drawGoal();};
+  input.oninput=field.onchange=span.onchange=()=>{goalNotice.textContent='';drawGoal();};
   drawGoal();
   return drawGoal;
  }
@@ -845,7 +880,7 @@ function mountDecisionDashboard(parent,data){
   updateSupervisor();
   updateDiscount();
  };
- metric.onchange=drawContributors;
+ metric.onchange=rankingMode.onchange=drawContributors;
  drawFollow();
  drawContributors();
  return panel;
