@@ -103,21 +103,35 @@ function readAppDashboard(){
 }
 
 function dashboardDataLabel(snapshot){
- return snapshot?.source==='local'?'本機 Excel':'模擬資料';
+ return snapshot?.source==='local'?'本機報表':'模擬資料';
 }
 
-async function readLocalDashboard(files){
- if(!files.length||files.length>3)throw Error('請選 1 至 3 份不同類型的點數報表。');
- const parsed=await Promise.all(files.map(previewWorkbook));
+async function readLocalDashboard(files,previous){
+ if(!files.length||files.length>4)throw Error('請選 1 至 4 份不同類型的報表。');
+ const parsed=await Promise.all(files.map(async file=>{
+  if(/\.tsv$/i.test(file.name)){
+   if(file.size>120000)throw Error('下線趨勢檔案最多 120 KB。');
+   return {type:'trend',summary:await parseSyncReport('trend',file)};
+  }
+  return previewWorkbook(file);
+ }));
  if(new Set(parsed.map(report=>report.type)).size!==parsed.length)throw Error('同一類報表請只選一份。');
- if(parsed.some(report=>!report.result.length||report.invalid))throw Error('有報表缺少可用的會員列，或含有格式異常的點數。');
- const workbooks=Object.fromEntries(parsed.map(report=>[report.type,report]));
- const reports=Object.fromEntries(parsed.map(report=>[report.type,summarizePointReport(report)]));
+ if(parsed.some(report=>report.type!=='trend'&&(!report.result.length||report.invalid))){
+  throw Error('有報表缺少可用的會員列，或含有格式異常的點數。');
+ }
+ const workbooks={...previous?.workbooks};
+ const reports={...previous?.reports};
+ for(const report of parsed){
+  if(report.type==='trend')reports.trend=report.summary;
+  else{
+   workbooks[report.type]=report;
+   reports[report.type]=summarizePointReport(report);
+  }
+ }
  const memberDirectory=buildMemberDirectory(workbooks);
- return {source:'local',syncedAt:Date.now(),reports,memberDirectory,
-  teamMonths:calculateTeamMonths(workbooks,memberDirectory),notes:new Map()};
+ return {source:'local',syncedAt:Date.now(),reports,workbooks,memberDirectory,
+  teamMonths:calculateTeamMonths(workbooks,memberDirectory),notes:previous?.notes??new Map()};
 }
-
 
 async function readDashboardFixture(source,signal){
  const {file}=dashboardSources[source];
@@ -205,35 +219,52 @@ function showDashboardCards(parent,data,openReport){
   const icon=node('span',info.tag,heading,'metric-icon');
   icon.setAttribute('aria-hidden','true');
   node('span',info.title,heading);
-  const periods=dashboardPeriods(report,info.metric);
-  const latest=periods.at(-1);
-  node('strong',latest?dashboardNumber.format(report.months[latest][info.metric]):'待同步',card,latest?'metric-value':'metric-empty');
-  node('span',latest?info.label+' · '+latest.replace('-','/'):info.label,card,'metric-caption');
-  if(latest)showMonthChange(card,reportMonthChange(report,info.metric,latest));
+  const metric=source==='trend'
+   ?['tv','pv','gv','ro'].find(field=>dashboardPeriods(report,field).length)??info.metric
+   :info.metric;
+  const label=metric===info.metric?info.label:reportMetricLabels[metric];
+  const latest=dashboardPeriods(report,metric).at(-1);
+  node('strong',latest?dashboardNumber.format(report.months[latest][metric]):report?'缺資料':'待同步',card,latest?'metric-value':'metric-empty');
+  node('span',latest?label+' · '+latest.replace('-','/'):label,card,'metric-caption');
+  if(latest)showMonthChange(card,reportMonthChange(report,metric,latest));
  }
 }
 
 function showTrend(parent,data){
  const report=data?.reports.trend;
- const periods=dashboardPeriods(report,'tv').slice(-6);
- if(!periods.length)return;
+ const metrics=['tv','pv','gv','ro'].filter(metric=>dashboardPeriods(report,metric).length);
+ if(!metrics.length)return;
  const panel=node('section',null,parent,'growth-card');
  const header=node('div',null,panel,'growth-header');
  node('h2','組織走勢',header);
- node('p','近 '+periods.length+' 個月 · 總購貨點數 TV',header);
- const max=Math.max(1,...periods.map(period=>report.months[period].tv));
+ const label=node('label','走勢點數',header);
+ const select=node('select',null,label);
+ for(const metric of metrics)node('option',reportMetricLabels[metric],select).value=metric;
+ select.value=metrics[0];
+ const periodNote=node('p','',header,'metric-caption');
  const chart=node('div',null,panel,'growth-chart');
- for(const period of periods){
-  const value=report.months[period].tv;
-  const row=node('div',null,chart,'growth-row');
-  node('span',period.slice(5)+' 月',row);
-  const bar=node('meter',null,row);
-  bar.min=0;
-  bar.max=max;
-  bar.value=value;
-  bar.setAttribute('aria-label',period+' 總購貨點數');
-  node('strong',dashboardNumber.format(value),row);
+ function draw(){
+  chart.replaceChildren();
+  const metric=select.value;
+  const periods=dashboardPeriods(report,metric).slice(-6);
+  const values=periods.map(period=>report.months[period][metric]);
+  const min=Math.min(0,...values);
+  const max=Math.max(1,...values);
+  periodNote.textContent='最近 '+periods.length+' 個有資料的月份';
+  for(const [index,period] of periods.entries()){
+   const value=values[index];
+   const row=node('div',null,chart,'growth-row');
+   node('span',period.replace('-','/'),row);
+   const bar=node('meter',null,row);
+   bar.min=min;
+   bar.max=max;
+   bar.value=value;
+   bar.setAttribute('aria-label',period+' '+reportMetricLabels[metric]);
+   node('strong',dashboardNumber.format(value),row);
+  }
  }
+ select.onchange=draw;
+ draw();
 }
 
 function mountAppDashboard(parent,openReport){
@@ -252,13 +283,13 @@ function mountAppDashboard(parent,openReport){
  const status=node('p','',hero,'dash-status');
  status.setAttribute('role','status');
  const local=node('details',null,hero);
- node('summary','用本機 Excel 查看實際會員',local);
- const fileLabel=node('label','選擇點數報表 XLSX',local);
+ node('summary','查看本機報表',local);
+ const fileLabel=node('label','選擇點數 XLSX 或下線趨勢 TSV',local);
  const input=node('input',null,fileLabel);
  input.type='file';
- input.accept='.xlsx';
+ input.accept='.xlsx,.tsv';
  input.multiple=true;
- const localStatus=node('p','選取一至三份不同類型的點數報表。會員資料只在此分頁處理。',local,'hero-note');
+ const localStatus=node('p','可分次加入報表。同類報表會以新檔更新，資料只留在此分頁。',local,'hero-note');
  localStatus.setAttribute('role','status');
  const clear=node('button','結束本機查看',local);
  clear.type='button';
@@ -270,10 +301,10 @@ function mountAppDashboard(parent,openReport){
   const attempt=++importRun;
   localStatus.textContent='正在讀取本機報表…';
   try{
-   const incoming=await readLocalDashboard(files);
+   const incoming=await readLocalDashboard(files,state.localSnapshot);
    if(attempt!==importRun||!hero.isConnected)return;
    state.localSnapshot=incoming;
-   localStatus.textContent='已載入 '+files.length+' 份報表，下方顯示你 Excel 裡的會員。';
+   localStatus.textContent='已更新 '+files.length+' 份報表。';
    state.draw();
   }catch(error){
    if(attempt===importRun&&hero.isConnected)localStatus.textContent=error.message;
@@ -297,7 +328,7 @@ function mountAppDashboard(parent,openReport){
   badge.textContent=dashboardDataLabel(snapshot);
   if(isLocal){
    local.open=true;
-   if(renderedSnapshot===undefined)localStatus.textContent='下方顯示本機 Excel 的會員與點數。';
+   if(renderedSnapshot===undefined)localStatus.textContent='可繼續加入或更新報表。';
   }
   action.disabled=phase==='running';
   actionLabel.textContent=phase==='running'?'同步中…':phase==='failed'?'重試失敗報表':'一鍵同步';
@@ -313,11 +344,11 @@ function mountAppDashboard(parent,openReport){
   }
   if(renderedSnapshot===snapshot)return;
   renderedSnapshot=snapshot;
-  when.textContent=isLocal?'本機 Excel · '+Object.keys(snapshot.reports).length+' 份已載入':snapshot?'上次同步 '+dashboardDate.format(snapshot.syncedAt)+'（台北時間）':'按下同步即可預覽四份報表。';
+  when.textContent=isLocal?'已載入：'+Object.keys(dashboardSources).filter(source=>snapshot.reports[source]).map(source=>dashboardSources[source].title).join('、'):snapshot?'上次同步 '+dashboardDate.format(snapshot.syncedAt)+'（台北時間）':'按下同步即可預覽四份報表。';
   content.replaceChildren();
   const area=node('section',null,content,'dashboard-overview');
   node('h2','報表總覽',area);
-  if(snapshot?.memberDirectory)content.insertBefore(mountDecisionDashboard(content,snapshot),area);
+  if(snapshot?.memberDirectory?.length)content.insertBefore(mountDecisionDashboard(content,snapshot),area);
   showDashboardCards(area,snapshot,openReport);
   showTrend(content,snapshot);
  };
@@ -933,7 +964,7 @@ function mountDashboardTeam(parent){
  const periods=Object.keys(data?.teamMonths??{}).sort().reverse();
  node('h1','團隊',parent,'app-page-title');
  if(!periods.length){
-  node('p','請在首頁按一次「一鍵同步」，再查看團隊活躍和排名。',parent,'empty-reports');
+  node('p',data?.source==='local'?'請在首頁加入會員點數 Excel，即可查看團隊活躍和排名。':'請在首頁按一次「一鍵同步」，再查看團隊活躍和排名。',parent,'empty-reports');
   return;
  }
  const filters=node('div',null,parent,'team-filters');
