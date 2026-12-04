@@ -97,9 +97,27 @@ function getAppDemoState(){
  return state;
 }
 
-function readAppDemo(){
- return getAppDemoState().snapshot;
+function readAppDashboard(){
+ const state=getAppDemoState();
+ return state.localSnapshot??state.snapshot;
 }
+
+function dashboardDataLabel(snapshot){
+ return snapshot?.source==='local'?'本機 Excel':'模擬資料';
+}
+
+async function readLocalDashboard(files){
+ if(!files.length||files.length>3)throw Error('請選 1 至 3 份不同類型的點數報表。');
+ const parsed=await Promise.all(files.map(previewWorkbook));
+ if(new Set(parsed.map(report=>report.type)).size!==parsed.length)throw Error('同一類報表請只選一份。');
+ if(parsed.some(report=>!report.result.length||report.invalid))throw Error('有報表缺少可用的會員列，或含有格式異常的點數。');
+ const workbooks=Object.fromEntries(parsed.map(report=>[report.type,report]));
+ const reports=Object.fromEntries(parsed.map(report=>[report.type,summarizePointReport(report)]));
+ const memberDirectory=buildMemberDirectory(workbooks);
+ return {source:'local',syncedAt:Date.now(),reports,memberDirectory,
+  teamMonths:calculateTeamMonths(workbooks,memberDirectory),notes:new Map()};
+}
+
 
 async function readDashboardFixture(source,signal){
  const {file}=dashboardSources[source];
@@ -177,6 +195,7 @@ function showDashboardCards(parent,data,openReport){
  const grid=node('div',null,parent,'dashboard-grid');
  for(const [source,info] of Object.entries(dashboardSources)){
   const report=data?.reports[source];
+  if(data?.source==='local'&&!report)continue;
   const card=node(report?'button':'article',null,grid,'metric-card metric-'+source);
   if(report){
    card.type='button';
@@ -222,7 +241,7 @@ function mountAppDashboard(parent,openReport){
  const hero=node('section',null,parent,'dashboard-hero');
  const top=node('div',null,hero,'hero-top');
  node('span','同步中心',top,'hero-context');
- node('span','模擬資料',top,'data-badge');
+ const badge=node('span','模擬資料',top,'data-badge');
  node('h1','四份報表，一次更新',hero);
  const when=node('p','',hero,'hero-note');
  const action=node('button',null,hero,'main-sync');
@@ -232,11 +251,54 @@ function mountAppDashboard(parent,openReport){
  arrow.setAttribute('aria-hidden','true');
  const status=node('p','',hero,'dash-status');
  status.setAttribute('role','status');
+ const local=node('details',null,hero);
+ node('summary','用本機 Excel 查看實際會員',local);
+ const fileLabel=node('label','選擇點數報表 XLSX',local);
+ const input=node('input',null,fileLabel);
+ input.type='file';
+ input.accept='.xlsx';
+ input.multiple=true;
+ const localStatus=node('p','選取一至三份不同類型的點數報表。會員資料只在此分頁處理。',local,'hero-note');
+ localStatus.setAttribute('role','status');
+ const clear=node('button','結束本機查看',local);
+ clear.type='button';
+ let importRun=0;
+ input.onchange=async()=>{
+  const files=Array.from(input.files);
+  input.value='';
+  if(!files.length)return;
+  const attempt=++importRun;
+  localStatus.textContent='正在讀取本機報表…';
+  try{
+   const incoming=await readLocalDashboard(files);
+   if(attempt!==importRun||!hero.isConnected)return;
+   state.localSnapshot=incoming;
+   localStatus.textContent='已載入 '+files.length+' 份報表，下方顯示你 Excel 裡的會員。';
+   state.draw();
+  }catch(error){
+   if(attempt===importRun&&hero.isConnected)localStatus.textContent=error.message;
+  }
+ };
+ clear.onclick=()=>{
+  importRun++;
+  state.localSnapshot=null;
+  localStatus.textContent='已結束本機查看。';
+  state.draw();
+ };
  const content=node('div',null,parent,'dashboard-content');
  let renderedSnapshot;
  state.draw=()=>{
   if(!hero.isConnected)return;
-  const {snapshot,phase,files,failed,saved}=state;
+  const {phase,files,failed,saved}=state;
+  const snapshot=state.localSnapshot??state.snapshot;
+  const isLocal=snapshot?.source==='local';
+  action.hidden=status.hidden=isLocal;
+  clear.hidden=!isLocal;
+  badge.textContent=dashboardDataLabel(snapshot);
+  if(isLocal){
+   local.open=true;
+   if(renderedSnapshot===undefined)localStatus.textContent='下方顯示本機 Excel 的會員與點數。';
+  }
   action.disabled=phase==='running';
   actionLabel.textContent=phase==='running'?'同步中…':phase==='failed'?'重試失敗報表':'一鍵同步';
   if(phase==='running')status.textContent='已讀取 '+files.size+' / 4 份模擬報表…';
@@ -251,7 +313,7 @@ function mountAppDashboard(parent,openReport){
   }
   if(renderedSnapshot===snapshot)return;
   renderedSnapshot=snapshot;
-  when.textContent=snapshot?'上次同步 '+dashboardDate.format(snapshot.syncedAt)+'（台北時間）':'按下同步即可預覽四份報表。';
+  when.textContent=isLocal?'本機 Excel · '+Object.keys(snapshot.reports).length+' 份已載入':snapshot?'上次同步 '+dashboardDate.format(snapshot.syncedAt)+'（台北時間）':'按下同步即可預覽四份報表。';
   content.replaceChildren();
   const area=node('section',null,content,'dashboard-overview');
   node('h2','報表總覽',area);
@@ -280,7 +342,7 @@ function reportMonthRows(report,metric,includeMissing=false){
 }
 
 function mountDashboardReports(parent,selected){
- const data=readAppDemo();
+ const data=readAppDashboard();
  node('h1','報表',parent,'app-page-title');
  if(!data){
   node('p','請先到首頁按「一鍵同步」，取得模擬報表。',parent,'empty-reports');
@@ -289,7 +351,8 @@ function mountDashboardReports(parent,selected){
  const controls=node('div',null,parent,'report-switch');
  controls.setAttribute('aria-label','報表分類');
  const detail=node('section',null,parent,'growth-card report-readout');
- let current=dashboardSources[selected]?selected:'preferred';
+ const sources=Object.entries(dashboardSources).filter(([source])=>data.reports[source]);
+ let current=data.reports[selected]?selected:sources[0][0];
  const buttons=[];
  let showAllMonths=false;
  function draw(){
@@ -297,7 +360,7 @@ function mountDashboardReports(parent,selected){
   for(const [source,button] of buttons)button.setAttribute('aria-pressed',String(source===current));
   const info=dashboardSources[current],report=data.reports[current];
   node('h2',info.title,detail);
-  node('p','模擬資料 · 比較同一點數欄位的月度表現',detail,'metric-caption');
+  node('p',dashboardDataLabel(data)+' · 比較同一點數欄位的月度表現',detail,'metric-caption');
   const metrics=Object.keys(reportMetricLabels).filter(key=>dashboardPeriods(report,key).length);
   const label=node('label','點數欄位',detail);
   const select=node('select',null,label);
@@ -332,7 +395,7 @@ function mountDashboardReports(parent,selected){
   select.onchange=drawMonthRows;
   drawMonthRows();
  }
- for(const [source,info] of Object.entries(dashboardSources)){
+ for(const [source,info] of sources){
   const button=node('button',info.title,controls);
   button.type='button';
   button.onclick=()=>{if(current!==source){current=source;showAllMonths=false;draw();}};
@@ -454,7 +517,8 @@ function followUpKey(accountId,period,memberId){
  return 'courage-follow-up:'+JSON.stringify([accountId,period,memberId]);
 }
 
-function readFollowUp(key){
+function readFollowUp(key,notes){
+ if(notes)return notes.get(key)??{done:false,note:''};
  try{
   const value=JSON.parse(localStorage.getItem(key)??'null');
   return {done:value?.done===true,note:typeof value?.note==='string'?value.note:''};
@@ -463,7 +527,7 @@ function readFollowUp(key){
  }
 }
 
-function mountTeamActivityChanges(parent,directory,openMember){
+function mountTeamActivityChanges(parent,directory,openMember,notes){
  const panel=node('section',null,parent,'growth-card team-panel');
  node('h2','會員活躍變化',panel);
  if(!directory){
@@ -494,10 +558,10 @@ function mountTeamActivityChanges(parent,directory,openMember){
   followFilter.disabled=!canTrack;
   const byMember=canTrack?members.map(member=>{
    const key=followUpKey(accountId,currentPeriod,member.id);
-   return {member,key,entry:readFollowUp(key)};
+   return {member,key,entry:readFollowUp(key,notes)};
   }):members.map(member=>({member}));
   const done=byMember.filter(row=>row.entry?.done).length;
-  progress.textContent=canTrack?(members.length-done)+' 位待追蹤 · '+done+' 位已追蹤。進度與備註儲存在此裝置。':'';
+  progress.textContent=canTrack?(members.length-done)+' 位待追蹤 · '+done+' 位已追蹤。'+(notes?'備註暫存在此分頁。':'進度與備註儲存在此裝置。'):'';
   const visible=byMember.filter(({entry})=>!canTrack||followFilter.value==='all'||(followFilter.value==='done')===entry.done);
   if(!visible.length)node('li','沒有符合這個條件的會員。',entries,'empty-rank');
   let focusTarget;
@@ -527,7 +591,8 @@ function mountTeamActivityChanges(parent,directory,openMember){
     event.preventDefault();
     try{
      const updated={done:status.value==='done',note:note.value.trim().slice(0,240)};
-     if(updated.done||updated.note)localStorage.setItem(key,JSON.stringify(updated));
+     if(notes)notes.set(key,updated);
+     else if(updated.done||updated.note)localStorage.setItem(key,JSON.stringify(updated));
      else localStorage.removeItem(key);
     }catch{
      feedback.textContent='此裝置無法儲存追蹤紀錄。';
@@ -576,7 +641,7 @@ function findNearPointGoal(directory,period,metric,target){
 function mountDecisionDashboard(parent,data){
  const panel=node('section',null,parent,'growth-card team-panel');
  node('h2','本月經營重點',panel);
- node('p','模擬資料',panel,'metric-caption');
+ node('p',dashboardDataLabel(data),panel,'metric-caption');
  const periods=Object.keys(data.teamMonths??{}).sort().reverse();
  if(!periods.length){
   node('p','這批資料沒有可比較的會員點數。',panel);
@@ -591,8 +656,14 @@ function mountDecisionDashboard(parent,data){
  node('h3','點數貢獻排行',contributions);
  const metricLabel=node('label','報表與點數',contributions);
  const metric=node('select',null,metricLabel);
- for(const [key,info] of Object.entries(leaderboardMetrics))node('option',info.label,metric).value=key;
- metric.value='non_supervisor_ppv';
+ const metricOptions=Object.entries(leaderboardMetrics).filter(([,info])=>data.reports[info.source]);
+ for(const [key,info] of metricOptions)node('option',info.label,metric).value=key;
+ metric.value=data.reports.non_supervisor?'non_supervisor_ppv':metricOptions[0][0];
+ if(data.source==='local'){
+  const {source,metric:field}=leaderboardMetrics[metric.value];
+  const latestWithPoints=periods.find(period=>data.memberDirectory.some(member=>member.reports[source]?.months[period]?.[field]>0));
+  if(latestWithPoints)month.value=latestWithPoints;
+ }
  const ranking=node('div',null,contributions);
  const goals=node('section',null,panel);
  node('h3','接近門檻的會員',goals);
@@ -624,7 +695,7 @@ function mountDecisionDashboard(parent,data){
    return;
   }
   const list=compareMemberActivity(data.memberDirectory,month.value,null).inactive;
-  const pending=list.filter(member=>!readFollowUp(followUpKey(owner,month.value,member.id)).done);
+  const pending=list.filter(member=>!readFollowUp(followUpKey(owner,month.value,member.id),data.notes).done);
   node('p',pending.length+' 位待跟進，'+(list.length-pending.length)+' 位已追蹤。這些會員上月有正點數，本月無正點數。',follow,'metric-caption');
   writeRows(follow,pending.slice(0,5).map(member=>({member})),
    ({member})=>'第 '+memberActivity(member,month.value).gen+' 代',
@@ -694,7 +765,7 @@ function mountDecisionDashboard(parent,data){
 }
 
 function mountDashboardTeam(parent){
- const data=readAppDemo();
+ const data=readAppDashboard();
  const periods=Object.keys(data?.teamMonths??{}).sort().reverse();
  node('h1','團隊',parent,'app-page-title');
  if(!periods.length){
@@ -711,8 +782,9 @@ function mountDashboardTeam(parent){
  const metricLabel=node('label','排名點數',filters);
  const metric=node('select',null,metricLabel);
  metric.setAttribute('aria-label','排名點數');
- for(const [key,info] of Object.entries(leaderboardMetrics))node('option',info.label,metric).value=key;
- metric.value='non_supervisor_ppv';
+ const metricOptions=Object.entries(leaderboardMetrics).filter(([,info])=>data.reports[info.source]);
+ for(const [key,info] of metricOptions)node('option',info.label,metric).value=key;
+ metric.value=data.reports.non_supervisor?'non_supervisor_ppv':metricOptions[0][0];
  const groupLabel=node('label','代數',filters);
  const generation=node('select',null,groupLabel);
  generation.setAttribute('aria-label','代數');
@@ -722,7 +794,7 @@ function mountDashboardTeam(parent){
  const ranks=node('ol',null,ranking,'team-ranking');
  const changePanel=node('div',null,parent);
  const openMember=mountTeamMemberDetails(parent,data.memberDirectory);
- const drawChanges=mountTeamActivityChanges(changePanel,data.memberDirectory,openMember);
+ const drawChanges=mountTeamActivityChanges(changePanel,data.memberDirectory,openMember,data.notes);
  function drawRanking(){
   const report=data.teamMonths[month.value];
   const rows=report.rankings[metric.value][generation.value];
@@ -755,7 +827,7 @@ function mountDashboardTeam(parent){
   const prior=data.teamMonths[previousDashboardMonth(month.value)];
   activity.replaceChildren();
   node('h2','團隊活躍率',activity);
-  node('p','模擬資料 · 以當月點數大於 0 判定活躍。',activity,'metric-caption');
+  node('p',dashboardDataLabel(data)+' · 以當月點數大於 0 判定活躍。',activity,'metric-caption');
   const totals=node('div',null,activity,'team-scores');
   for(const limit of [3,6])showActivityScore(totals,limit+' 代內',sumTeamGroups(report,limit),prior&&sumTeamGroups(prior,limit));
   const detail=node('details',null,activity,'team-details');
@@ -764,7 +836,7 @@ function mountDashboardTeam(parent){
   for(const gen of generations)showActivityScore(byGeneration,'第 '+gen+' 代',report.groups[gen],prior?.groups[gen]);
   node('p','本次試算使用優惠顧客 PV、非督導 PPV、督導 TV。分母含有效零點會員，同一會員只算一次。',detail,'metric-caption');
   node('p',report.unknown+' 位因點數缺漏、代數不一致或活躍判定衝突，未納入計算。',detail,'metric-caption');
-  node('p','目前根據虛擬報表試算。',detail,'metric-caption');
+
   drawRanking();
   drawChanges(month.value,Number(generation.value),Boolean(prior));
  }
