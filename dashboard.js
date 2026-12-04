@@ -18,26 +18,30 @@ const leaderboardMetrics={
 };
 const generations=[1,2,3,4,5,6];
 
-function calculateTeamMonths(workbooks){
+function memberActivity(member,period){
+ const groups=new Set();
+ const flags=new Set();
+ for(const [source,report] of Object.entries(member.reports)){
+  groups.add(report.gen);
+  const value=report.months[period]?.[activityMetric[source]];
+  if(Number.isFinite(value))flags.add(value>0);
+ }
+ return {
+  gen:groups.size===1?[...groups][0]:null,
+  active:flags.size===1?[...flags][0]:null,
+  hasPoints:flags.size>0,
+ };
+}
+
+function calculateTeamMonths(workbooks,directory){
  const periods=[...new Set(Object.values(workbooks).flatMap(report=>report.months))].sort();
  return Object.fromEntries(periods.flatMap(period=>{
-  const members=new Map();
-  for(const [source,report] of Object.entries(workbooks)){
-   const metric=activityMetric[source];
-   for(const person of report.result){
-    const entry=members.get(person.id)??{groups:new Set(),flags:new Set()};
-    entry.groups.add(person.gen);
-    const amount=person.data[period]?.[metric];
-    if(Number.isFinite(amount))entry.flags.add(amount>0);
-    members.set(person.id,entry);
-   }
-  }
-  if(![...members.values()].some(entry=>entry.flags.size))return [];
+  const members=new Map(directory.map(member=>[member.id,memberActivity(member,period)]));
+  if(![...members.values()].some(entry=>entry.hasPoints))return [];
   const groups=Object.fromEntries(generations.map(gen=>[gen,{active:0,valid:0}]));
   let unknown=0;
-  for(const {groups:memberGroups,flags} of members.values()){
-   const [gen]=memberGroups, [active]=flags;
-   if(memberGroups.size!==1||flags.size!==1){unknown++;continue;}
+  for(const {gen,active} of members.values()){
+   if(gen===null||active===null){unknown++;continue;}
    groups[gen].valid++;
    if(active)groups[gen].active++;
   }
@@ -45,7 +49,7 @@ function calculateTeamMonths(workbooks){
    const byGeneration=Object.fromEntries(generations.map(gen=>[gen,[]]));
    for(const person of workbooks[source]?.result??[]){
     const amount=person.data[period]?.[metric];
-    if(Number.isFinite(amount)&&amount>0&&members.get(person.id)?.groups.size===1){
+    if(Number.isFinite(amount)&&amount>0&&members.get(person.id)?.gen===person.gen){
      byGeneration[person.gen].push({name:person.name||person.id,id:person.id,amount});
     }
    }
@@ -64,12 +68,17 @@ function sumTeamGroups(month,through){
  }),{active:0,valid:0});
 }
 
-function showActivityScore(parent,title,{active,valid}){
+function showActivityScore(parent,title,{active,valid},prior){
  const card=node('article',null,parent,'metric-card team-score');
  node('h3',title,card,'team-label');
  const rate=valid?dashboardNumber.format(active/valid*100)+'%':'缺資料';
  node('strong',rate,card,'metric-value');
  node('p',active+' / '+valid+' 位有效會員',card,'metric-caption');
+ if(valid&&prior?.valid){
+  const difference=(active/valid-prior.active/prior.valid)*100;
+  const rounded=Math.round(difference*10)/10;
+  node('p','較上月 '+(rounded>0?'+':'')+dashboardNumber.format(rounded)+' 個百分點',card,'metric-caption');
+ }
 }
 
 const appDemoStates=new WeakMap();
@@ -128,10 +137,8 @@ async function syncAppDemo(state){
   try{
    const reports=Object.fromEntries([...state.files].map(([source,result])=>[source,result.summary]));
    const workbooks=Object.fromEntries([...state.files].filter(([,result])=>result.workbook).map(([source,result])=>[source,result.workbook]));
-   state.snapshot={
-    syncedAt:Date.now(),reports,teamMonths:calculateTeamMonths(workbooks),
-    memberDirectory:buildMemberDirectory(workbooks),
-   };
+   const memberDirectory=buildMemberDirectory(workbooks);
+   state.snapshot={syncedAt:Date.now(),reports,teamMonths:calculateTeamMonths(workbooks,memberDirectory),memberDirectory};
    state.phase='complete';
    state.saved=true;
    try{localStorage.setItem('courage-report-dashboard:'+syncOwner,JSON.stringify(state.snapshot));}catch{state.saved=false;}
@@ -429,6 +436,57 @@ function mountTeamMemberDetails(parent,directory){
  return openMember;
 }
 
+function compareMemberActivity(directory,period,generation){
+ const result={activated:[],inactive:[],unknown:[]};
+ for(const member of directory){
+  const current=memberActivity(member,period);
+  if(current.gen!==generation)continue;
+  const prior=memberActivity(member,previousDashboardMonth(period));
+  if(current.active===null||prior.active===null)result.unknown.push(member);
+  else if(!prior.active&&current.active)result.activated.push(member);
+  else if(prior.active&&!current.active)result.inactive.push(member);
+ }
+ return result;
+}
+
+function mountTeamActivityChanges(parent,directory,openMember){
+ const panel=node('section',null,parent,'growth-card team-panel');
+ node('h2','會員活躍變化',panel);
+ if(!directory){
+  node('p','回首頁同步一次，即可比較個別會員的活躍變化。',panel);
+  return ()=>{};
+ }
+ const totals=node('p','',panel);
+ const label=node('label','查看名單',panel);
+ const filter=node('select',null,label);
+ for(const [key,title] of [['inactive','上月活躍，本月無正點數'],['activated','本月轉為正點數'],['unknown','兩個月資料不足或有衝突']]){
+  node('option',title,filter).value=key;
+ }
+ const entries=node('ul',null,panel,'team-ranking');
+ let current;
+ function showList(){
+  entries.replaceChildren();
+  const members=current?.[filter.value]??[];
+  if(!members.length)node('li','沒有符合這個條件的會員。',entries,'empty-rank');
+  for(const member of members){
+   const item=node('li',null,entries);
+   const button=node('button',member.name,item);
+   button.type='button';
+   button.onclick=()=>openMember(member.id);
+  }
+ }
+ filter.onchange=showList;
+ return (period,generation,hasPrior)=>{
+  filter.disabled=!hasPrior;
+  current=hasPrior?compareMemberActivity(directory,period,generation):null;
+  totals.textContent=hasPrior
+   ?'第 '+generation+' 代：'+current.inactive.length+' 位本月無正點數、'+current.activated.length+' 位本月開始有正點數、'+current.unknown.length+' 位無法比較。'
+   :'上個月沒有可比較的團隊資料。';
+  entries.hidden=!hasPrior;
+  showList();
+ };
+}
+
 function mountDashboardTeam(parent){
  const data=readAppDemo();
  const periods=Object.keys(data?.teamMonths??{}).sort().reverse();
@@ -456,7 +514,9 @@ function mountDashboardTeam(parent){
  const rankTitle=node('h2','各代 Top 10',ranking);
  const rankCopy=node('p','',ranking,'metric-caption');
  const ranks=node('ol',null,ranking,'team-ranking');
+ const changePanel=node('div',null,parent);
  const openMember=mountTeamMemberDetails(parent,data.memberDirectory);
+ const drawChanges=mountTeamActivityChanges(changePanel,data.memberDirectory,openMember);
  function drawRanking(){
   const report=data.teamMonths[month.value];
   const rows=report.rankings[metric.value][generation.value];
@@ -486,21 +546,23 @@ function mountDashboardTeam(parent){
  }
  function draw(){
   const report=data.teamMonths[month.value];
+  const prior=data.teamMonths[previousDashboardMonth(month.value)];
   activity.replaceChildren();
   node('h2','團隊活躍率',activity);
   node('p','模擬資料 · 以當月點數大於 0 判定活躍。',activity,'metric-caption');
   const totals=node('div',null,activity,'team-scores');
-  for(const limit of [3,6])showActivityScore(totals,limit+' 代內',sumTeamGroups(report,limit));
+  for(const limit of [3,6])showActivityScore(totals,limit+' 代內',sumTeamGroups(report,limit),prior&&sumTeamGroups(prior,limit));
   const detail=node('details',null,activity,'team-details');
   node('summary','查看各代活躍率與口徑',detail);
   const byGeneration=node('div',null,detail,'team-scores');
-  for(const gen of generations)showActivityScore(byGeneration,'第 '+gen+' 代',report.groups[gen]);
+  for(const gen of generations)showActivityScore(byGeneration,'第 '+gen+' 代',report.groups[gen],prior?.groups[gen]);
   node('p','本次試算使用優惠顧客 PV、非督導 PPV、督導 TV。分母含有效零點會員，同一會員只算一次。',detail,'metric-caption');
   node('p',report.unknown+' 位因點數缺漏、代數不一致或活躍判定衝突，未納入計算。',detail,'metric-caption');
   node('p','目前根據虛擬報表試算。',detail,'metric-caption');
   drawRanking();
+  drawChanges(month.value,Number(generation.value),Boolean(prior));
  }
- month.onchange=draw;
- generation.onchange=metric.onchange=drawRanking;
+ month.onchange=generation.onchange=draw;
+ metric.onchange=drawRanking;
  draw();
 }
