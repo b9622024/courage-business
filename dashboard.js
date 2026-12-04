@@ -255,6 +255,7 @@ function mountAppDashboard(parent,openReport){
   content.replaceChildren();
   const area=node('section',null,content,'dashboard-overview');
   node('h2','報表總覽',area);
+  if(snapshot?.memberDirectory)content.insertBefore(mountDecisionDashboard(content,snapshot),area);
   showDashboardCards(area,snapshot,openReport);
   showTrend(content,snapshot);
  };
@@ -440,7 +441,7 @@ function compareMemberActivity(directory,period,generation){
  const result={activated:[],inactive:[],unknown:[]};
  for(const member of directory){
   const current=memberActivity(member,period);
-  if(current.gen!==generation)continue;
+  if(current.gen===null||(generation!==null&&current.gen!==generation))continue;
   const prior=memberActivity(member,previousDashboardMonth(period));
   if(current.active===null||prior.active===null)result.unknown.push(member);
   else if(!prior.active&&current.active)result.activated.push(member);
@@ -551,6 +552,145 @@ function mountTeamActivityChanges(parent,directory,openMember){
   entries.hidden=!hasPrior;
   showList();
  };
+}
+
+function rankPointContributors(directory,period,source,metric){
+ const entries=directory.flatMap(member=>{
+  const value=member.reports[source]?.months[period]?.[metric];
+  return Number.isFinite(value)&&value>0?[{member,value}]:[];
+ });
+ const total=entries.reduce((sum,entry)=>sum+entry.value,0);
+ return entries.sort((a,b)=>b.value-a.value||a.member.id.localeCompare(b.member.id))
+  .map(entry=>({...entry,share:entry.value/total*100}));
+}
+
+function findNearPointGoal(directory,period,metric,target){
+ if(!Number.isFinite(target)||target<=0)return [];
+ return directory.flatMap(member=>{
+  const value=member.reports.non_supervisor?.months[period]?.[metric];
+  const gap=target-value;
+  return Number.isFinite(value)&&value>0&&gap>0&&gap<=target/5?[{member,value,gap}]:[];
+ }).sort((a,b)=>a.gap-b.gap||a.member.id.localeCompare(b.member.id));
+}
+
+function mountDecisionDashboard(parent,data){
+ const panel=node('section',null,parent,'growth-card team-panel');
+ node('h2','本月經營重點',panel);
+ node('p','模擬資料',panel,'metric-caption');
+ const periods=Object.keys(data.teamMonths??{}).sort().reverse();
+ if(!periods.length){
+  node('p','這批資料沒有可比較的會員點數。',panel);
+  return panel;
+ }
+ const monthLabel=node('label','查看月份',panel);
+ const month=node('select',null,monthLabel);
+ for(const period of periods)node('option',period.replace('-','/'),month).value=period;
+
+ const follow=node('section',null,panel);
+ const contributions=node('section',null,panel);
+ node('h3','點數貢獻排行',contributions);
+ const metricLabel=node('label','報表與點數',contributions);
+ const metric=node('select',null,metricLabel);
+ for(const [key,info] of Object.entries(leaderboardMetrics))node('option',info.label,metric).value=key;
+ metric.value='non_supervisor_ppv';
+ const ranking=node('div',null,contributions);
+ const goals=node('section',null,panel);
+ node('h3','接近門檻的會員',goals);
+ node('p','以非督導報表單月點數試算。輸入你的追蹤門檻，列出差距在門檻 20% 以內的人。這項試算無法判定正式資格。',goals,'metric-caption');
+ const detail=node('div',null,panel);
+ detail.hidden=true;
+ let openDetails;
+ function showMember(member,source,pointsMetric){
+  if(!openDetails)openDetails=mountTeamMemberDetails(detail,data.memberDirectory);
+  detail.hidden=false;
+  openDetails(member.id,source,pointsMetric);
+ }
+ function writeRows(parent,items,describe,source,pointsMetric,empty){
+  if(!items.length){node('p',empty,parent,'metric-caption');return;}
+  const list=node('ol',null,parent,'team-ranking');
+  for(const item of items){
+   const row=node('li',null,list,'month-row');
+   const button=node('button',item.member.name,row,'rank-member');
+   button.type='button';
+   button.onclick=()=>showMember(item.member,source,pointsMetric);
+   node('span',describe(item),row);
+  }
+ }
+ function drawFollow(){
+  follow.replaceChildren();
+  node('h3','值得跟進',follow);
+  if(!data.teamMonths[previousDashboardMonth(month.value)]){
+   node('p','缺少上月資料，暫無可比較的跟進名單。',follow,'metric-caption');
+   return;
+  }
+  const list=compareMemberActivity(data.memberDirectory,month.value,null).inactive;
+  const pending=list.filter(member=>!readFollowUp(followUpKey(owner,month.value,member.id)).done);
+  node('p',pending.length+' 位待跟進，'+(list.length-pending.length)+' 位已追蹤。這些會員上月有正點數，本月無正點數。',follow,'metric-caption');
+  writeRows(follow,pending.slice(0,5).map(member=>({member})),
+   ({member})=>'第 '+memberActivity(member,month.value).gen+' 代',
+   undefined,undefined,'這個月份沒有符合條件的待跟進會員。');
+  if(pending.length>5)node('p','首頁顯示前 5 位，全部名單可在團隊頁按代數查看。',follow,'metric-caption');
+ }
+ function drawContributors(){
+  ranking.replaceChildren();
+  const {source,metric:field}=leaderboardMetrics[metric.value];
+  const contributors=rankPointContributors(data.memberDirectory,month.value,source,field);
+  node('p','占比以當月這份報表的正點數合計計算，只比較同一點數欄位。',ranking,'metric-caption');
+  writeRows(ranking,contributors.slice(0,5),({value,share})=>dashboardNumber.format(value)+' 點 · '+dashboardNumber.format(share)+'%',
+   source,field,'這個月份沒有正點數。');
+ }
+ function mountGoal(title){
+  const box=node('details',null,goals,'team-details');
+  node('summary',title,box);
+  const inputLabel=node('label','自訂門檻點數',box);
+  const input=node('input',null,inputLabel);
+  input.type='number';
+  input.min='0';
+  input.step='any';
+  const fieldLabel=node('label','用哪種點數試算',box);
+  const field=node('select',null,fieldLabel);
+  for(const key of ['ppv','qpv','qdv'])node('option',reportMetricLabels[key],field).value=key;
+  const example=node('button','帶入示範門檻',box);
+  example.type='button';
+  const list=node('div',null,box);
+  example.onclick=()=>{
+   const first=rankPointContributors(data.memberDirectory,month.value,'non_supervisor',field.value)[0];
+   if(!first)return;
+   input.value=String(Number((first.value*1.1).toPrecision(9)));
+   drawGoal();
+  };
+  function drawGoal(){
+   example.disabled=!data.memberDirectory.some(member=>{
+    const points=member.reports.non_supervisor?.months[month.value]?.[field.value];
+    return Number.isFinite(points)&&points>0;
+   });
+   list.replaceChildren();
+   const target=input.valueAsNumber;
+   if(!Number.isFinite(target)||target<=0){
+    node('p','請輸入大於 0 的門檻點數。',list,'metric-caption');
+    return;
+   }
+   const candidates=findNearPointGoal(data.memberDirectory,month.value,field.value,target);
+   writeRows(list,candidates,({value,gap})=>dashboardNumber.format(value)+' 點，差 '+dashboardNumber.format(gap)+' 點',
+    'non_supervisor',field.value,'這個月份沒有符合試算條件的會員。');
+  }
+  input.oninput=field.onchange=drawGoal;
+  drawGoal();
+  return drawGoal;
+ }
+ const updateSupervisor=mountGoal('接近督導門檻試算');
+ const updateDiscount=mountGoal('接近 58 折門檻試算');
+ month.onchange=()=>{
+  detail.hidden=true;
+  drawFollow();
+  drawContributors();
+  updateSupervisor();
+  updateDiscount();
+ };
+ metric.onchange=drawContributors;
+ drawFollow();
+ drawContributors();
+ return panel;
 }
 
 function mountDashboardTeam(parent){
