@@ -448,7 +448,7 @@ function buildMemberDirectory(workbooks){
  return [...members.values()].sort((a,b)=>a.name.localeCompare(b.name,'zh-TW')||a.id.localeCompare(b.id));
 }
 
-function mountTeamMemberDetails(parent,directory){
+function mountTeamMemberDetails(parent,directory,customize){
  const panel=node('section',null,parent,'growth-card team-panel');
  node('h2','會員點數明細',panel);
  const details=node('div',null,panel);
@@ -475,6 +475,7 @@ function mountTeamMemberDetails(parent,directory){
   const title=node('h3',member.name,details);
   title.tabIndex=-1;
   node('p','會員編號 '+member.id,details,'metric-caption');
+  customize?.(details,member);
   const sourceLabel=node('label','報表來源',details);
   const sourceSelect=node('select',null,sourceLabel);
   for(const key of Object.keys(member.reports)){
@@ -552,7 +553,7 @@ function readFollowUp(key,notes){
  if(notes)return notes.get(key)??{done:false,note:''};
  try{
   const value=JSON.parse(localStorage.getItem(key)??'null');
-  return {done:value?.done===true,note:typeof value?.note==='string'?value.note:''};
+  return {done:value?.done===true,note:typeof value?.note==='string'?value.note:'',pinned:value?.pinned===true};
  }catch{
   return {done:false,note:''};
  }
@@ -560,9 +561,9 @@ function readFollowUp(key,notes){
 
 function writeFollowUp(key,entry,notes){
  if(notes){
-  if(entry.done||entry.note)notes.set(key,entry);
+  if(entry.done||entry.note||entry.pinned)notes.set(key,entry);
   else notes.delete(key);
- }else if(entry.done||entry.note)localStorage.setItem(key,JSON.stringify(entry));
+ }else if(entry.done||entry.note||entry.pinned)localStorage.setItem(key,JSON.stringify(entry));
  else localStorage.removeItem(key);
 }
 
@@ -630,7 +631,7 @@ function mountTeamActivityChanges(parent,directory,openMember,notes){
     event.preventDefault();
     try{
      const updated={done:status.value==='done',note:note.value.trim().slice(0,240)};
-     writeFollowUp(key,updated,notes);
+     writeFollowUp(key,{...readFollowUp(key,notes),...updated},notes);
     }catch{
      feedback.textContent='此裝置無法儲存追蹤紀錄。';
      return;
@@ -743,6 +744,7 @@ function mountDecisionDashboard(parent,data){
  const reason=node('select',null,reasonLabel);
  node('option','上月有正點數，本月沒有',reason).value='inactive';
  node('option','本月仍有正點數，但下滑',reason).value='decline';
+ node('option','我加入的跟進名單',reason).value='pinned';
  const followNotice=node('p','',follow,'metric-caption');
  followNotice.setAttribute('role','status');
  const followList=node('div',null,follow);
@@ -770,8 +772,37 @@ function mountDecisionDashboard(parent,data){
  const detail=node('div',null,panel);
  detail.hidden=true;
  let openDetails;
+ function memberFollowKey(member){
+  return followUpKey(owner,month.value,member.id);
+ }
+ function mountPin(details,member){
+  const key=memberFollowKey(member);
+  const action=node('button','',details);
+  action.type='button';
+  const status=node('p','',details,'metric-caption');
+  status.setAttribute('role','status');
+  function draw(){
+   const pinned=readFollowUp(key,data.notes).pinned===true;
+   action.textContent=pinned?'從跟進名單移除':'加入本月跟進名單';
+   action.setAttribute('aria-pressed',String(pinned));
+  }
+  action.onclick=()=>{
+   const entry=readFollowUp(key,data.notes);
+   const pinned=!entry.pinned;
+   try{
+    writeFollowUp(key,{...entry,pinned},data.notes);
+   }catch{
+    status.textContent='無法更新跟進名單，請再試一次。';
+    return;
+   }
+   status.textContent=pinned?'已加入。可在首頁「值得跟進」查看。':'已從手動加入的名單移除。';
+   if(reason.value==='pinned')drawFollow();
+   draw();
+  };
+  draw();
+ }
  function showMember(member,source,pointsMetric){
-  if(!openDetails)openDetails=mountTeamMemberDetails(detail,data.memberDirectory);
+  if(!openDetails)openDetails=mountTeamMemberDetails(detail,data.memberDirectory,mountPin);
   detail.hidden=false;
   openDetails(member.id,source,pointsMetric);
  }
@@ -791,18 +822,19 @@ function mountDecisionDashboard(parent,data){
  function drawFollow(){
   followList.replaceChildren();
   const decline=reason.value==='decline';
-  if(!decline&&!data.teamMonths[previousDashboardMonth(month.value)]){
+  const pinned=reason.value==='pinned';
+  if(!pinned&&!decline&&!data.teamMonths[previousDashboardMonth(month.value)]){
    node('p','缺少上月資料，暫無可比較的跟進名單。',followList,'metric-caption');
    return;
   }
   const {source,metric:field}=leaderboardMetrics[metric.value];
   const directory=selectedMembers();
   const list=decline?rankPointDeclines(directory,month.value,source,field)
+   :pinned?directory.filter(member=>readFollowUp(memberFollowKey(member),data.notes).pinned).map(member=>({member}))
    :compareMemberActivity(directory,month.value,null).inactive.map(member=>({member}));
-  const keyFor=member=>followUpKey(owner,month.value,member.id);
   const pending=[],completed=[];
   for(const entry of list){
-   const group=readFollowUp(keyFor(entry.member),data.notes).done?completed:pending;
+   const group=readFollowUp(memberFollowKey(entry.member),data.notes).done?completed:pending;
    group.push(entry);
   }
   node('p',pending.length+' 位待跟進，'+completed.length+' 位已追蹤。',followList,'metric-caption');
@@ -819,14 +851,14 @@ function mountDecisionDashboard(parent,data){
   function renderFollowRows(destination,items){
    return writeRows(destination,items,({member,value,change})=>decline
     ?'少 '+dashboardNumber.format(-change)+' 點 · 本月 '+dashboardNumber.format(value)+' 點'
-    :'第 '+memberActivity(member,month.value).gen+' 代',
+    :memberActivity(member,month.value).gen===null?'代數待確認':'第 '+memberActivity(member,month.value).gen+' 代',
     decline?source:undefined,decline?field:undefined,
-    showCompleted?'這個月份還沒有已追蹤的會員。':'這個月份沒有符合條件的待跟進會員。',(row,member)=>{
+    showCompleted?'這個月份還沒有已追蹤的會員。':pinned?'可從貢獻排行或試算名單點姓名，再加入跟進。':'這個月份沒有符合條件的待跟進會員。',(row,member)=>{
      const action=node('button',showCompleted?'改回待跟進':'標記已追蹤',row);
      action.type='button';
      action.setAttribute('aria-label',member.name+'：'+action.textContent);
      action.onclick=()=>{
-      const key=keyFor(member);
+      const key=memberFollowKey(member);
       const entry=readFollowUp(key,data.notes);
       try{
        writeFollowUp(key,{...entry,done:!showCompleted},data.notes);
