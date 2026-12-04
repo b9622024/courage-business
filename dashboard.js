@@ -527,6 +527,14 @@ function readFollowUp(key,notes){
  }
 }
 
+function writeFollowUp(key,entry,notes){
+ if(notes){
+  if(entry.done||entry.note)notes.set(key,entry);
+  else notes.delete(key);
+ }else if(entry.done||entry.note)localStorage.setItem(key,JSON.stringify(entry));
+ else localStorage.removeItem(key);
+}
+
 function mountTeamActivityChanges(parent,directory,openMember,notes){
  const panel=node('section',null,parent,'growth-card team-panel');
  node('h2','會員活躍變化',panel);
@@ -591,9 +599,7 @@ function mountTeamActivityChanges(parent,directory,openMember,notes){
     event.preventDefault();
     try{
      const updated={done:status.value==='done',note:note.value.trim().slice(0,240)};
-     if(notes)notes.set(key,updated);
-     else if(updated.done||updated.note)localStorage.setItem(key,JSON.stringify(updated));
-     else localStorage.removeItem(key);
+     writeFollowUp(key,updated,notes);
     }catch{
      feedback.textContent='此裝置無法儲存追蹤紀錄。';
      return;
@@ -638,6 +644,16 @@ function findNearPointGoal(directory,period,metric,target){
  }).sort((a,b)=>a.gap-b.gap||a.member.id.localeCompare(b.member.id));
 }
 
+const goalPointFields=['ppv','qpv','qdv'];
+
+function readDashboardGoal(key){
+ try{
+  const saved=JSON.parse(localStorage.getItem(key)??'null');
+  if(saved?.target>0&&Number.isFinite(saved.target)&&goalPointFields.includes(saved.field))return saved;
+ }catch{}
+ return null;
+}
+
 function mountDecisionDashboard(parent,data){
  const panel=node('section',null,parent,'growth-card team-panel');
  node('h2','本月經營重點',panel);
@@ -652,6 +668,12 @@ function mountDecisionDashboard(parent,data){
  for(const period of periods)node('option',period.replace('-','/'),month).value=period;
 
  const follow=node('section',null,panel);
+ const followTitle=node('h3','值得跟進',follow);
+ followTitle.tabIndex=-1;
+ const followNotice=node('p','',follow,'metric-caption');
+ followNotice.setAttribute('role','status');
+ const followList=node('div',null,follow);
+ let showCompleted=false;
  const contributions=node('section',null,panel);
  node('h3','點數貢獻排行',contributions);
  const metricLabel=node('label','報表與點數',contributions);
@@ -676,7 +698,7 @@ function mountDecisionDashboard(parent,data){
   detail.hidden=false;
   openDetails(member.id,source,pointsMetric);
  }
- function writeRows(parent,items,describe,source,pointsMetric,empty){
+ function writeRows(parent,items,describe,source,pointsMetric,empty,decorate){
   if(!items.length){node('p',empty,parent,'metric-caption');return;}
   const list=node('ol',null,parent,'team-ranking');
   for(const item of items){
@@ -685,22 +707,50 @@ function mountDecisionDashboard(parent,data){
    button.type='button';
    button.onclick=()=>showMember(item.member,source,pointsMetric);
    node('span',describe(item),row);
+   decorate?.(row,item.member);
   }
  }
  function drawFollow(){
-  follow.replaceChildren();
-  node('h3','值得跟進',follow);
+  followList.replaceChildren();
   if(!data.teamMonths[previousDashboardMonth(month.value)]){
-   node('p','缺少上月資料，暫無可比較的跟進名單。',follow,'metric-caption');
+   node('p','缺少上月資料，暫無可比較的跟進名單。',followList,'metric-caption');
    return;
   }
   const list=compareMemberActivity(data.memberDirectory,month.value,null).inactive;
-  const pending=list.filter(member=>!readFollowUp(followUpKey(owner,month.value,member.id),data.notes).done);
-  node('p',pending.length+' 位待跟進，'+(list.length-pending.length)+' 位已追蹤。這些會員上月有正點數，本月無正點數。',follow,'metric-caption');
-  writeRows(follow,pending.slice(0,5).map(member=>({member})),
+  const keyFor=member=>followUpKey(owner,month.value,member.id);
+  const pending=list.filter(member=>!readFollowUp(keyFor(member),data.notes).done);
+  const completed=list.filter(member=>readFollowUp(keyFor(member),data.notes).done);
+  node('p',pending.length+' 位待跟進，'+completed.length+' 位已追蹤。這些會員上月有正點數，本月無正點數。',followList,'metric-caption');
+  if(data.notes)node('p','本機 Excel 的追蹤狀態與備註暫存在此分頁。',followList,'metric-caption');
+  const toggle=node('button',showCompleted?'查看待跟進':'查看已追蹤',followList);
+  toggle.type='button';
+  toggle.onclick=()=>{
+   showCompleted=!showCompleted;
+   drawFollow();
+   followTitle.focus();
+  };
+  const selected=showCompleted?completed:pending;
+  writeRows(followList,selected.slice(0,5).map(member=>({member})),
    ({member})=>'第 '+memberActivity(member,month.value).gen+' 代',
-   undefined,undefined,'這個月份沒有符合條件的待跟進會員。');
-  if(pending.length>5)node('p','首頁顯示前 5 位，全部名單可在團隊頁按代數查看。',follow,'metric-caption');
+   undefined,undefined,showCompleted?'這個月份還沒有已追蹤的會員。':'這個月份沒有符合條件的待跟進會員。',(row,member)=>{
+    const action=node('button',showCompleted?'改回待跟進':'標記已追蹤',row);
+    action.type='button';
+    action.setAttribute('aria-label',member.name+'：'+action.textContent);
+    action.onclick=()=>{
+     const key=keyFor(member);
+     const entry=readFollowUp(key,data.notes);
+     try{
+      writeFollowUp(key,{...entry,done:!showCompleted},data.notes);
+     }catch{
+      followNotice.textContent='無法儲存追蹤狀態，請再試一次。';
+      return;
+     }
+     followNotice.textContent=member.name+(showCompleted?'已改回待跟進。':'已標記為已追蹤。');
+     drawFollow();
+     followTitle.focus();
+    };
+   });
+  if(selected.length>5)node('p','首頁顯示前 5 位，全部名單可在團隊頁按代數查看。',followList,'metric-caption');
  }
  function drawContributors(){
   ranking.replaceChildren();
@@ -710,7 +760,8 @@ function mountDecisionDashboard(parent,data){
   writeRows(ranking,contributors.slice(0,5),({value,share})=>dashboardNumber.format(value)+' 點 · '+dashboardNumber.format(share)+'%',
    source,field,'這個月份沒有正點數。');
  }
- function mountGoal(title){
+ function mountGoal(title,id){
+  const key='courage-point-goal:'+JSON.stringify([owner,id]);
   const box=node('details',null,goals,'team-details');
   node('summary',title,box);
   const inputLabel=node('label','自訂門檻點數',box);
@@ -720,10 +771,43 @@ function mountDecisionDashboard(parent,data){
   input.step='any';
   const fieldLabel=node('label','用哪種點數試算',box);
   const field=node('select',null,fieldLabel);
-  for(const key of ['ppv','qpv','qdv'])node('option',reportMetricLabels[key],field).value=key;
+  for(const metric of goalPointFields)node('option',reportMetricLabels[metric],field).value=metric;
+  const saved=readDashboardGoal(key);
+  field.value=saved?.field??'ppv';
+  if(saved)input.value=String(saved.target);
   const example=node('button','帶入示範門檻',box);
   example.type='button';
+  const save=node('button','儲存試算門檻',box);
+  save.type='button';
+  const clear=node('button','清除已存門檻',box);
+  clear.type='button';
+  clear.hidden=!saved;
+  const goalNotice=node('p','',box,'metric-caption');
+  goalNotice.setAttribute('role','status');
   const list=node('div',null,box);
+  save.onclick=()=>{
+   const target=input.valueAsNumber;
+   if(!Number.isFinite(target)||target<=0)return;
+   try{
+    localStorage.setItem(key,JSON.stringify({target,field:field.value}));
+    goalNotice.textContent='門檻已儲存在此裝置。';
+    clear.hidden=false;
+   }catch{
+    goalNotice.textContent='此裝置無法儲存門檻。';
+   }
+  };
+  clear.onclick=()=>{
+   try{
+    localStorage.removeItem(key);
+    input.value='';
+    field.value='ppv';
+    clear.hidden=true;
+    goalNotice.textContent='已清除儲存的門檻。';
+    drawGoal();
+   }catch{
+    goalNotice.textContent='此裝置無法清除門檻。';
+   }
+  };
   example.onclick=()=>{
    const first=rankPointContributors(data.memberDirectory,month.value,'non_supervisor',field.value)[0];
    if(!first)return;
@@ -737,7 +821,8 @@ function mountDecisionDashboard(parent,data){
    });
    list.replaceChildren();
    const target=input.valueAsNumber;
-   if(!Number.isFinite(target)||target<=0){
+   save.disabled=!Number.isFinite(target)||target<=0;
+   if(save.disabled){
     node('p','請輸入大於 0 的門檻點數。',list,'metric-caption');
     return;
    }
@@ -745,14 +830,16 @@ function mountDecisionDashboard(parent,data){
    writeRows(list,candidates,({value,gap})=>dashboardNumber.format(value)+' 點，差 '+dashboardNumber.format(gap)+' 點',
     'non_supervisor',field.value,'這個月份沒有符合試算條件的會員。');
   }
-  input.oninput=field.onchange=drawGoal;
+  input.oninput=field.onchange=()=>{goalNotice.textContent='';drawGoal();};
   drawGoal();
   return drawGoal;
  }
- const updateSupervisor=mountGoal('接近督導門檻試算');
- const updateDiscount=mountGoal('接近 58 折門檻試算');
+ const updateSupervisor=mountGoal('接近督導門檻試算','supervisor');
+ const updateDiscount=mountGoal('接近 58 折門檻試算','discount');
  month.onchange=()=>{
   detail.hidden=true;
+  showCompleted=false;
+  followNotice.textContent='';
   drawFollow();
   drawContributors();
   updateSupervisor();
