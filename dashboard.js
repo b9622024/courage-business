@@ -72,33 +72,73 @@ function showActivityScore(parent,title,{active,valid}){
  node('p',active+' / '+valid+' 位有效會員',card,'metric-caption');
 }
 
-function readAppDemo(){
- try{
-  const value=JSON.parse(localStorage.getItem('courage-report-dashboard:'+owner)??'null');
-  if(!Number.isFinite(value?.syncedAt)||!Object.keys(dashboardSources).every(source=>value.reports?.[source]?.months))return null;
-  return value;
- }catch{
-  return null;
+const appDemoStates=new WeakMap();
+
+function getAppDemoState(){
+ let state=appDemoStates.get(account);
+ if(!state){
+  let snapshot=null;
+  try{
+   const value=JSON.parse(localStorage.getItem('courage-report-dashboard:'+owner)??'null');
+   if(Number.isFinite(value?.syncedAt)&&Object.keys(dashboardSources).every(source=>value.reports?.[source]?.months))snapshot=value;
+  }catch{}
+  state={snapshot,files:new Map(),failed:[],phase:'idle',saved:true};
+  appDemoStates.set(account,state);
  }
+ return state;
 }
 
-async function simulateAppSync(){
+function readAppDemo(){
+ return getAppDemoState().snapshot;
+}
+
+async function readDashboardFixture(source,signal){
+ const {file}=dashboardSources[source];
+ const response=await fetch('/examples/app-demo/'+file,{credentials:'omit',signal,redirect:'error'});
+ if(!response.ok)throw Error('取得失敗');
+ const input=new File([await response.blob()],file);
+ const workbook=source==='trend'?null:await previewWorkbook(input);
+ if(workbook&&(workbook.type!==source||!workbook.result.length||workbook.invalid))throw Error('格式不符');
+ const {count,months}=workbook?summarizePointReport(workbook):await parseSyncReport(source,input);
+ return {summary:{count,months},workbook};
+}
+
+async function syncAppDemo(state){
+ if(state.phase==='running')return;
+ const syncAccount=account;
+ const syncOwner=owner;
+ const sources=state.phase==='failed'?state.failed:Object.keys(dashboardSources);
+ if(state.phase!=='failed')state.files.clear();
+ state.failed=[];
+ state.phase='running';
+ state.draw();
  const signal=AbortSignal.timeout(12000);
- const results=await Promise.allSettled(Object.entries(dashboardSources).map(async ([source,{file}])=>{
-  const response=await fetch('/examples/app-demo/'+file,{credentials:'omit',signal,redirect:'error'});
-  if(!response.ok)throw Error('取得失敗');
-  const input=new File([await response.blob()],file);
-  const workbook=source==='trend'?null:await previewWorkbook(input);
-  if(workbook&&(workbook.type!==source||!workbook.result.length||workbook.invalid))throw Error('格式不符');
-  const summary=workbook?summarizePointReport(workbook):await parseSyncReport(source,input);
-  return {source,summary:{count:summary.count,months:summary.months},workbook};
+ await Promise.all(sources.map(async source=>{
+  try{
+   state.files.set(source,await readDashboardFixture(source,signal));
+  }catch{
+   state.failed.push(source);
+  }
+  state.draw();
  }));
- const failed=Object.values(dashboardSources).filter((_,index)=>results[index].status==='rejected');
- if(failed.length)throw Error('這次未更新：'+failed.map(report=>report.title).join('、')+'未能取得或解析。');
- const loaded=results.map(result=>result.value);
- const workbooks=Object.fromEntries(loaded.filter(report=>report.workbook).map(report=>[report.source,report.workbook]));
- const reports=Object.fromEntries(loaded.map(report=>[report.source,report.summary]));
- return {syncedAt:Date.now(),reports,teamMonths:calculateTeamMonths(workbooks)};
+ if(account!==syncAccount)return;
+ if(state.failed.length){
+  state.phase='failed';
+ }else{
+  try{
+   const reports=Object.fromEntries([...state.files].map(([source,result])=>[source,result.summary]));
+   const workbooks=Object.fromEntries([...state.files].filter(([,result])=>result.workbook).map(([source,result])=>[source,result.workbook]));
+   state.snapshot={syncedAt:Date.now(),reports,teamMonths:calculateTeamMonths(workbooks)};
+   state.phase='complete';
+   state.saved=true;
+   try{localStorage.setItem('courage-report-dashboard:'+syncOwner,JSON.stringify(state.snapshot));}catch{state.saved=false;}
+  }catch{
+   state.phase='invalid';
+  }finally{
+   state.files.clear();
+  }
+ }
+ state.draw();
 }
 
 function dashboardPeriods(report,metric){
@@ -168,8 +208,7 @@ function showTrend(parent,data){
 }
 
 function mountAppDashboard(parent,openReport){
- const viewOwner=owner;
- let data=readAppDemo();
+ const state=getAppDemoState();
  const hero=node('section',null,parent,'dashboard-hero');
  const top=node('div',null,hero,'hero-top');
  node('span','同步中心',top,'hero-context');
@@ -178,39 +217,39 @@ function mountAppDashboard(parent,openReport){
  const when=node('p','',hero,'hero-note');
  const action=node('button',null,hero,'main-sync');
  action.type='button';
- node('span','一鍵同步',action);
+ const actionLabel=node('span','一鍵同步',action);
  const arrow=node('span','→',action,'sync-arrow');
  arrow.setAttribute('aria-hidden','true');
  const status=node('p','',hero,'dash-status');
  status.setAttribute('role','status');
  const content=node('div',null,parent,'dashboard-content');
- function draw(){
-  when.textContent=data?'上次同步 '+dashboardDate.format(data.syncedAt)+'（台北時間）':'按下同步即可預覽四份報表。';
+ let renderedSnapshot;
+ state.draw=()=>{
+  if(!hero.isConnected)return;
+  const {snapshot,phase,files,failed,saved}=state;
+  action.disabled=phase==='running';
+  actionLabel.textContent=phase==='running'?'同步中…':phase==='failed'?'重試失敗報表':'一鍵同步';
+  if(phase==='running')status.textContent='已讀取 '+files.size+' / 4 份模擬報表…';
+  if(phase==='failed'){
+   const missing=Object.keys(dashboardSources).filter(source=>failed.includes(source)).map(source=>dashboardSources[source].title);
+   const kept=snapshot?'，仍顯示上次同步結果':'';
+   status.textContent='已讀取 '+files.size+' / 4 份。'+missing.join('、')+'未能更新'+kept+'。';
+  }
+  if(phase==='invalid')status.textContent='無法整理這次的報表，請再試一次。';
+  if(phase==='complete'){
+   status.textContent='已更新 4 份模擬報表。點選下方報表可查看月度明細。'+(saved?'':'此裝置無法保存，重新登入後需再同步。');
+  }
+  if(renderedSnapshot===snapshot)return;
+  renderedSnapshot=snapshot;
+  when.textContent=snapshot?'上次同步 '+dashboardDate.format(snapshot.syncedAt)+'（台北時間）':'按下同步即可預覽四份報表。';
   content.replaceChildren();
   const area=node('section',null,content,'dashboard-overview');
   node('h2','報表總覽',area);
-  showDashboardCards(area,data,openReport);
-  showTrend(content,data);
- }
- draw();
- action.onclick=async()=>{
-  if(action.disabled)return;
-  action.disabled=true;
-  status.textContent='正在同步四份報表…';
-  try{
-   const next=await simulateAppSync();
-   if(owner!==viewOwner)return;
-   data=next;
-   try{localStorage.setItem('courage-report-dashboard:'+viewOwner,JSON.stringify(next));}catch{}
-   if(!hero.isConnected)return;
-   draw();
-   status.textContent='已更新 4 份模擬報表。點選下方報表可查看月度明細。';
-  }catch(error){
-   if(hero.isConnected)status.textContent=error.message;
-  }finally{
-   action.disabled=false;
-  }
+  showDashboardCards(area,snapshot,openReport);
+  showTrend(content,snapshot);
  };
+ state.draw();
+ action.onclick=()=>syncAppDemo(state);
 }
 
 const reportMetricLabels={
