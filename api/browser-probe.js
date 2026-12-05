@@ -33,7 +33,7 @@ function resolveBrowserConnection(session, apiKey) {
   return target;
 }
 
-function connectFixtureBrowser(target){
+function connectFixtureBrowser(target,onEvent){
   const socket = new WebSocket(target);
   let sequence = 0;
   let pending;
@@ -67,10 +67,10 @@ function connectFixtureBrowser(target){
   socket.addEventListener('close',()=>stop(opened?'cloud_fixture_failed':'browser_connection_failed'),{once:true});
   socket.addEventListener('error',()=>stop(opened?'cloud_fixture_failed':'browser_connection_failed'),{once:true});
   socket.addEventListener('message',({data})=>{
-    if(!pending)return;
     try{
       const reply=JSON.parse(data);
-      if(reply.id!==pending.id)return;
+      if(reply.method)onEvent?.(reply);
+      if(!pending||reply.id!==pending.id)return;
       const {resolve,reject}=pending;
       pending=undefined;
       if(reply.error)reject(new Error('cloud_fixture_failed'));
@@ -94,6 +94,60 @@ function connectFixtureBrowser(target){
     });
   }
   return {send,close:()=>stop('cloud_fixture_failed')};
+}
+
+const MYHERBALIFE_LOGIN = 'https://www.myherbalife.com/zh-TW/';
+
+async function checkMyHerbalifeLogin(target,state){
+  let mainFrame;
+  let tabSession;
+  let status;
+  function observe(event){
+    const {params,method,sessionId}=event;
+    if(method==='Network.responseReceived'&&sessionId===tabSession&&params.type==='Document'&&params.frameId===mainFrame){
+      status=params.response.status;
+    }
+  }
+  const cdp=connectFixtureBrowser(target,observe);
+  try{
+    await cdp.send('Browser.setDownloadBehavior',{behavior:'deny'});
+    const {targetId}=await cdp.send('Target.createTarget',{url:'about:blank'});
+    const {sessionId}=await cdp.send('Target.attachToTarget',{targetId,flatten:true});
+    if(typeof sessionId!=='string'||!sessionId)return 'myherbalife_connection_failed';
+    tabSession=sessionId;
+    state.connected=true;
+    const {frameTree}=await cdp.send('Page.getFrameTree',{},sessionId);
+    mainFrame=frameTree.frame.id;
+    await cdp.send('Network.enable',{},sessionId);
+    const navigation=await cdp.send('Page.navigate',{url:MYHERBALIFE_LOGIN},sessionId);
+    if(status===403)return 'myherbalife_forbidden';
+    if(navigation.errorText||navigation.isDownload)return 'myherbalife_connection_failed';
+
+    for(let attempt=0;attempt<12;attempt++){
+      if(status===403)return 'myherbalife_forbidden';
+      if(status>=400)return 'myherbalife_connection_failed';
+      const reply=await cdp.send('Runtime.evaluate',{
+        expression:`(() => {
+          const host=location.hostname.toLowerCase();
+          if (location.protocol !== 'https:' || (host !== 'myherbalife.com' && !host.endsWith('.myherbalife.com'))) return false;
+          return Array.from(document.querySelectorAll('input[type="password"]')).some(field =>
+            field.getClientRects().length > 0 && getComputedStyle(field).visibility === 'visible');
+        })()`,
+        returnByValue:true,
+      },sessionId).catch(error=>{
+        if(error.message!=='cloud_fixture_failed')throw error;
+        return null;
+      });
+      if(status===403)return 'myherbalife_forbidden';
+      if(status>=200&&status<300&&reply?.result?.value===true)return 'myherbalife_login_visible';
+      if(attempt<11)await new Promise(resolve=>setTimeout(resolve,350));
+    }
+    return 'myherbalife_connection_failed';
+  }catch{
+    return status===403?'myherbalife_forbidden':'myherbalife_connection_failed';
+  }finally{
+    cdp.close();
+  }
 }
 
 async function fetchCloudFixtures(target,state){
@@ -232,7 +286,7 @@ module.exports = async function handler(req, res) {
   if (!/^Bearer [\w.-]+$/.test(auth ?? '')) return send(401, { code: 'login_required' });
 
   const mode = req.body?.mode ?? 'blank';
-  if (!['blank', 'cloud_fixtures', 'cloud_sync'].includes(mode)) {
+  if (!['blank', 'cloud_fixtures', 'cloud_sync', 'myherbalife_login'].includes(mode)) {
     return send(400, { code: 'invalid_probe_mode' });
   }
 
@@ -298,7 +352,9 @@ module.exports = async function handler(req, res) {
     path = '/' + encodeURIComponent(session.id);
     result.created = true;
     const connection = resolveBrowserConnection(session, process.env.BROWSERBASE_API_KEY);
-    if (mode !== 'blank') {
+    if (mode === 'myherbalife_login') {
+      diagnostic = await checkMyHerbalifeLogin(connection, result);
+    } else if (mode !== 'blank') {
       acquired = await fetchCloudFixtures(connection, result);
       diagnostic = Object.keys(acquired).length === Object.keys(fixtures).length
         ? 'cloud_fixtures_verified' : 'cloud_fixtures_incomplete';
@@ -328,6 +384,12 @@ module.exports = async function handler(req, res) {
         // If cleanup cannot be verified here, the provider timeout still applies.
       }
     }
+  }
+  if(mode==='myherbalife_login'){
+    const observed=diagnostic==='myherbalife_login_visible'||diagnostic==='myherbalife_forbidden';
+    return send(observed?200:502,{
+      ...result,code:observed?diagnostic:'myherbalife_connection_failed',
+    });
   }
   if (result.connected && !result.closed) diagnostic = 'session_close_unverified';
   const filesVerified = mode === 'blank' || Object.keys(acquired).length === Object.keys(fixtures).length;

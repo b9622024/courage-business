@@ -52,6 +52,7 @@ if(tab==='tools'){
  }
  mountSyncJobs(tools,quota);
  mountSyncExample(v,quota,showReceipt);
+ mountMyHerbalifeLoginTest(v,quota);
  mountReportPreview(tools);
  mountOrgTrendPreview(tools);
  mountCloudDemo(tools);
@@ -746,6 +747,43 @@ function mountCloudDemo(v){
  async function run(clearDemo){if(!confirm(clearDemo?'確認清除五筆虛擬會員及其測試紀錄？':'確認建立五筆虛擬會員供跨裝置驗收？'))return;add.disabled=remove.disabled=true;
  try{await req('/rest/v1/rpc/demo_data',{method:'POST',body:JSON.stringify({p_remove:clearDemo})});await load();$('status').textContent=clearDemo?'測試資料已清除':'雲端測試資料已建立，請以手機登入同一帳號。';render()}catch(e){$('status').textContent=e.message}finally{add.disabled=remove.disabled=false}}
  add.onclick=()=>run(false);remove.onclick=()=>run(true);
+}
+
+function mountMyHerbalifeLoginTest(parent,quota){
+ if(!quota)return;
+ const panel=node('section',null,parent,'item');
+ node('h2','MyHerbalife 登入頁測試',panel);
+ node('p','只開啟官方登入頁，與其他雲端測試共用每日一次額度。',panel);
+ const button=node('button','只測 MyHerbalife 登入頁',panel);
+ button.type='button';
+ const result=node('p','',panel);
+ result.setAttribute('role','status');
+ const hint=node('p','',panel);
+ quota.bind(button,async()=>{
+  result.textContent='正在檢查官方登入頁…';
+  try{
+   const response=await fetch('/api/browser-probe',{
+    method:'POST',
+    headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+    body:JSON.stringify({mode:'myherbalife_login'}),
+   });
+   const outcome=await response.json();
+   const messages={
+    myherbalife_login_visible:'登入頁：已確認畫面顯示密碼欄位。',
+    myherbalife_forbidden:'403：官方網站的頁面請求遭拒絕。',
+    myherbalife_connection_failed:'連線失敗：無法確認登入頁。',
+    daily_limit_reached:'今日測試額度已用完。',
+    login_required:'登入已失效，請重新登入。',
+    owner_required:'此測試限管理員使用。',
+    browserbase_not_configured:'連線失敗：雲端瀏覽器設定未完成。',
+   };
+   const message=messages[outcome.code]??'連線失敗：雲端測試未完成。';
+   const cleanup=outcome.created?' '+(outcome.closed?'工作階段已關閉。':'尚未確認工作階段關閉。'):'';
+   result.textContent=message+cleanup;
+  }catch{
+   result.textContent='連線失敗：無法取得測試結果。';
+  }
+ },hint);
 }
 
 function mountSyncJobs(v,quota){
